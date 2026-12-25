@@ -55,7 +55,7 @@ But more importantly: the LLM learns WHERE things go. After enough violations, i
 
 ## Level System and Decomposition Pressure
 
-The level system creates decomposition pressure through cyclomatic complexity bands and function length limits. A file's name gives its level, and each level has its own band and limits in `gleipnir_statistics.toml`:
+The level system creates decomposition pressure through what each level may be built from, a complexity ceiling per level, and function length limits. A file's name gives its level, and each level has its own ceiling and limits in `gleipnir_statistics.toml`:
 
 - **ffi**: Black-box FFI bindings. Peers with primitive — neither imports the other.
 - **primitive**: Does exactly one thing. Imports only structure.
@@ -66,7 +66,7 @@ The level system creates decomposition pressure through cyclomatic complexity ba
 - **orchestrate**: Sequences zone calls. Wiring, not logic.
 - **entry point**: cli.py or __main__.py, recognised by filename. Thinnest wrapper.
 
-A function's complexity must fall inside its level's band. Above the band is a ceiling violation — the function belongs higher, or needs decomposition. Below the band is a gravity violation — the function is too simple for its level and must move down. Gravity fires at a level whose band starts above the simplest possible function, and it prevents the LLM from floating everything up to a level with looser limits.
+A function belongs one level above the highest thing it uses. Placed higher than that is a gravity violation — the function has floated up past where its parts put it and must move down; gravity prevents the LLM from floating everything up to a level with looser limits. Complexity above the level's ceiling is a ceiling violation — the function holds more than one step and needs decomposition. Complexity is a proxy for that, never what decides a function's level.
 
 Same-level imports are banned. This is the primary anti-monolith binding. The LLM cannot build object-like clusters because functions at the same level cannot import each other. If two functions need each other, they must be composed at the next level up.
 

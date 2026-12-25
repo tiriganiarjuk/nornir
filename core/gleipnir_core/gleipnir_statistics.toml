@@ -51,37 +51,35 @@ max_function_lines = 25
 # [v1.outside]
 
 # ─── V2 zone architecture ──────────────────────────────────────────
-# Per-level parameters. CC bounds define level identity.
+# Per-level parameters. A level is set by what a function is made of
+# (v2_composition_floor); max_cc is the ceiling of the complexity a level holds.
 # Style parameters inherit from [defaults] unless overridden.
 # max_cc absent = no ceiling.
 #
 # Level scheme:
 #   L0 = structure (no config — data shapes only)
-#   L1 = primitive + ffi (leaf functions, CC=1)
-#   L2 = simple (building blocks, CC=1-3)
-#   L3 = dispatch in logic zones (thin routing, CC=1-2)
-#   L4 = composed (business logic, CC=4-8)
-#   L5 = assembled (thin composition, CC=1-2)
-#   L6 = dispatch in orchestrate zone (routing for L7, CC=1-2)
-#   L7 = orchestrate (pipeline wiring, CC=1-5)
-#   L8 = entry point (cli.py/__main__.py, CC=1-2)
+#   L1 = primitive + ffi (leaf functions)
+#   L2 = simple (building blocks)
+#   L3 = dispatch in logic zones (thin routing)
+#   L4 = composed (business logic)
+#   L5 = assembled (thin composition)
+#   L6 = dispatch in orchestrate zone (routing for L7)
+#   L7 = orchestrate (pipeline wiring)
+#   L8 = entry point (cli.py/__main__.py)
 
 [v2.l1]
-min_cc = 1
 max_cc = 1
 max_function_lines = 10
 max_nesting_depth = 2
 max_function_params = 3
 
 [v2.l2]
-min_cc = 1
 max_cc = 3
 max_function_lines = 20
 max_nesting_depth = 3
 max_function_params = 4
 
 [v2.l3]
-min_cc = 1
 max_cc = 2
 max_function_lines = 20
 max_nesting_depth = 1            # dispatch is flat routing — no nesting allowed
@@ -89,21 +87,18 @@ max_function_params = 3
 max_functions_outside_zones = 0  # dispatch files contain ONLY dispatch tables
 
 [v2.l4]
-min_cc = 4
 max_cc = 8
 max_function_lines = 30
 max_nesting_depth = 4
 max_function_params = 5
 
 [v2.l5]
-min_cc = 1
 max_cc = 2
 max_function_lines = 30
 max_nesting_depth = 2
 max_function_params = 5
 
 [v2.l6]
-min_cc = 1
 max_cc = 2
 max_function_lines = 20
 max_nesting_depth = 1            # orchestrate dispatch is flat routing
@@ -111,14 +106,12 @@ max_function_params = 3
 max_functions_outside_zones = 0  # dispatch files contain ONLY dispatch tables
 
 [v2.l7]
-min_cc = 1
 max_cc = 5
 max_function_lines = 30
 max_nesting_depth = 2
 max_function_params = 5
 
 [v2.l8]
-min_cc = 1
 max_cc = 2
 max_function_lines = 30
 max_nesting_depth = 4

@@ -724,19 +724,18 @@ fn is_wildcard_case(case_node: tree_sitter::Node, source: &[u8]) -> bool {
 }
 
 // -------------------------------------------------------------------------
-// check_v2_cc_level — gravity and ceiling enforcement
+// check_v2_cc_level — the ceiling of a level
 // -------------------------------------------------------------------------
 
-/// Check that function cyclomatic complexity matches the v2 level.
+/// Check that no function's cyclomatic complexity passes its level's ceiling.
 ///
-/// Gravity: CC below the level minimum → function must move down.
-/// Ceiling: CC above the level maximum → function must move up.
+/// How low a function belongs is decided by what it is made of, in
+/// `v2_composition_floor`; complexity answers only whether a level holds it.
 pub fn check_v2_cc_level(source: &ParsedSource, config: &CheckConfig) -> Vec<Violation> {
-    let min_cc = config.min_cc;
     let max_cc = config.max_cc;
 
-    // Levels without CC bounds (Structure, EntryPoint, Outside) have min=0/max=MAX
-    if min_cc == 0 && max_cc == usize::MAX {
+    // Levels without a ceiling (Structure, Outside) have max=MAX
+    if max_cc == usize::MAX {
         return Vec::new();
     }
 
@@ -751,14 +750,7 @@ pub fn check_v2_cc_level(source: &ParsedSource, config: &CheckConfig) -> Vec<Vio
 
             let cc = cyclomatic_complexity(func_node, source.source_bytes);
 
-            if cc < min_cc {
-                violations.push(violation(
-                    node_line(func_node),
-                    format!(
-                        "{func_name}() gravity violation: too simple for this level — belongs at a lower level",
-                    ),
-                ));
-            } else if cc > max_cc {
+            if cc > max_cc {
                 violations.push(violation(
                     node_line(func_node),
                     format!(
@@ -1233,24 +1225,17 @@ def foo():
     }
 
     #[test]
-    fn cc_no_gravity_for_cc1_in_simple() {
-        let parsed = parse_with_path(
-            "def foo():\n    return 1\n",
-            "/project/src/pkg/logic/pure/check/simple.py",
-        );
-        let violations = check_v2_cc_level(&parsed, &v2_config(crate::structures::Level::L2));
-        assert!(violations.is_empty());
-    }
-
-    #[test]
-    fn cc_gravity_violation_in_composed() {
-        let parsed = parse_with_path(
-            "def foo(x):\n    if x:\n        return 1\n    return 0\n",
-            "/project/src/pkg/logic/pure/check/composed.py",
-        );
-        let violations = check_v2_cc_level(&parsed, &v2_config(crate::structures::Level::L4));
-        assert_eq!(violations.len(), 1);
-        assert!(violations[0].message.contains("gravity"));
+    fn a_simple_function_in_composed_is_not_a_complexity_finding() {
+        // How low a function belongs is decided by what it is made of: v2_composition_floor.
+        // The complexity measure answers only whether a level's ceiling is passed.
+        for (code, level) in [
+            ("def foo(x):\n    if x:\n        return 1\n    return 0\n", crate::structures::Level::L4),
+            ("def foo():\n    return 1\n", crate::structures::Level::L4),
+            ("def foo():\n    return 1\n", crate::structures::Level::L2),
+        ] {
+            let parsed = parse_with_path(code, "/project/src/pkg/logic/pure/check/composed.py");
+            assert!(check_v2_cc_level(&parsed, &v2_config(level)).is_empty(), "{code}");
+        }
     }
 
     #[test]
@@ -1300,15 +1285,9 @@ def foo():
     #[test]
     fn cc_level_messages_carry_no_numbers() {
         let ceiling = parse_with_path(HIGH_CC_FUNCTION, "/project/src/pkg/logic/pure/check/primitive.py");
-        let gravity = parse_with_path(
-            "def foo():\n    return 1\n",
-            "/project/src/pkg/logic/pure/check/composed.py",
-        );
-        let mut violations = check_v2_cc_level(&ceiling, &v2_config(crate::structures::Level::L1));
-        violations.extend(check_v2_cc_level(&gravity, &v2_config(crate::structures::Level::L4)));
-        assert_eq!(violations.len(), 2);
+        let violations = check_v2_cc_level(&ceiling, &v2_config(crate::structures::Level::L1));
+        assert_eq!(violations.len(), 1);
         assert!(violations[0].message.contains("foo") && violations[0].message.contains("ceiling violation"));
-        assert!(violations[1].message.contains("foo") && violations[1].message.contains("gravity violation"));
         for viol in &violations {
             assert!(!viol.message.contains(|c: char| c.is_ascii_digit()), "{}", viol.message);
         }

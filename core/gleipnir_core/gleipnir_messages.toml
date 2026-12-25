@@ -228,10 +228,10 @@ direction = "Remove the import. Use modern syntax (PEP 695 type statements, X | 
 canary = "LLM adds future annotations from training data patterns that predate Python 3.10+."
 
 [init_files_empty]
-detail = "__init__.py files must be empty."
-signal = "Non-empty __init__.py files create hidden import side effects and implicit re-exports."
-direction = "Move all code out of __init__.py into explicit modules."
-canary = "LLM puts code in __init__.py to make imports shorter."
+detail = "__init__.py holds a statement. An __init__.py is ephemeral: it must be replaceable by an empty file without anything breaking. A comment is fine; code, a docstring or an import is not."
+signal = "Code in __init__.py runs on every import of the package: hidden side effects, implicit re-exports, and a second place to look for what a module holds."
+direction = "Move the statement into the module it belongs to and import it from there by its full path. Leave __init__.py empty, or with a comment only."
+canary = "LLM puts code in __init__.py to make imports shorter, or to re-export a package's names in one place."
 
 [no_dunder_all]
 detail = "__all__ obfuscates the real import graph."
@@ -582,10 +582,16 @@ direction = "Don't try to work around this by restructuring the import — the b
 canary = "LLM imports freely across zones and levels, reconstructing OOP topology through cross-boundary dependencies."
 
 [v2_cc_level]
-detail = "Function cyclomatic complexity does not match its level."
-signal = "Each level has a CC band of its own. Functions must live at the lowest level their complexity allows. Below the band = gravity violation (too simple for this level). Above the band = ceiling violation (too complex for this level)."
-direction = "Gravity violation: your function is simpler than this level requires — move it to a lower level where simpler functions belong. This is good news — your function is clean enough to be a building block. Ceiling violation: your function has too many branches for this level — decompose it. Extract the branching paths into separate functions at this level, then compose them from the level above. Each extracted function should do one thing."
-canary = "LLM places functions at whatever level is convenient, ignoring the CC band that defines each level's purpose."
+detail = "Function holds more branching than its level allows. Complexity is a proxy: the function is holding more than one step."
+signal = "A level is defined by what a function is made of. Each level also has a ceiling on how much a function there may decide by itself; past it, a decomposition exists that has not been found yet."
+direction = "Ask what the function combines and what its one step is. Move each other step into its own function a level below, and join them here. The flag resolves because the shape is right."
+canary = "LLM shaves branches until the measure fits — folds two conditions into one expression, hides a branch in a lookup or a ternary — without finding the decomposition."
+
+[v2_composition_floor]
+detail = "Function sits above what it is made of. A function belongs one level above the highest thing it uses: a function that joins primitives is simple, one that joins simple functions is composed, one that joins composed results is assembled."
+signal = "The level of a file says what its functions are built from. A function placed higher than its parts put it hides where it belongs and takes looser limits it has no use for; the next function built on it is placed too high in turn."
+direction = "Move the function down to the level one above the highest thing it uses. A function that uses nothing from the project but its data shapes is a primitive."
+canary = "LLM imports a higher-level function it does not need, or parks a helper in a higher file next to its caller, so that the function seems made of more than it is."
 
 [v2_structure_no_logic]
 detail = "Logic found in structure zone. Structure holds only Pydantic models and enums — pure data shapes, no computation."
@@ -631,7 +637,7 @@ canary = "LLM keeps module-level constants out of logic by writing the same lite
 
 [unknown_file_in_zone]
 detail = "This file has a name that doesn't belong in this zone. Each zone has a fixed set of valid filenames that encode the composition level. A file that doesn't match any level name cannot be classified and cannot participate in the import hierarchy."
-signal = "Unrecognized filenames bypass the level system entirely. The file gets no CC bounds, no import rules, no gravity enforcement — it exists outside the architecture while physically sitting inside it."
+signal = "Unrecognized filenames bypass the level system entirely. The file gets no complexity ceiling, no import rules, no level floor — it exists outside the architecture while physically sitting inside it."
 direction = "Rename the file to one of the valid level names for this zone. In pure/impure/transform zones: ffi.py, primitive.py, simple.py, dispatch.py, composed.py, assembled.py. In the orchestrate zone: orchestrate.py, dispatch.py. Entry points (cli.py, __main__.py) live at the project root, not inside zones. The filename IS the level declaration — it tells gleipnir what rules to apply."
 canary = "LLM creates arbitrarily named files inside zones, bypassing the level system that enforces decomposition and import boundaries."
 

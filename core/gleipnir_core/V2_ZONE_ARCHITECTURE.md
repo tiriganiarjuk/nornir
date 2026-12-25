@@ -10,7 +10,7 @@ Rules and primers degrade as context fills. Heuristic guardrails catch structura
 
 The deepest source of drift is an architectural gap. An LLM with nowhere legal to put orchestration logic or transform logic distributes both across `logic/pure/` — the only overflow valve available. The fragmented monolith is the LLM solving real problems in the worst possible place.
 
-This architecture gives orchestration and transformation zones of their own (orchestrate, transform) and enforces decomposition through cyclomatic complexity bands — not by instruction but by making the wrong thing more expensive than the right thing.
+This architecture gives orchestration and transformation zones of their own (orchestrate, transform) and places every function by what it is made of, with a complexity ceiling per level — not by instruction but by making the wrong thing more expensive than the right thing.
 
 ---
 
@@ -79,18 +79,16 @@ Levels are numbered positions in the import hierarchy. The number is the level �
 | L7 | orchestrate.py | Pipeline wiring across zones |
 | L8 | cli.py, __main__.py | Entry point, thinnest wrapper |
 
-Each level from L1 up has a complexity band and its own length, nesting and parameter limits. Their one home is `gleipnir_statistics.toml`.
+Each level from L1 up has a complexity ceiling and its own length, nesting and parameter limits. Their one home is `gleipnir_statistics.toml`.
 
-### Complexity Bands — Gravity and Ceiling
+### Gravity and Ceiling
 
-A band is a lower and an upper bound on a function's cyclomatic complexity. Every function in a file must fall inside the band of that file's level.
+A level is set by what a function is made of: a function belongs one level above the highest-level thing it uses, at the lowest function level whose ceiling its complexity fits under.
 
-- Below the band → **gravity violation**: the function is too simple for this level and belongs at a lower one
-- Above the band → **ceiling violation**: the function is too complex for this level and belongs at a higher one, or needs decomposition
+- Placed higher than that → **gravity** (`v2_composition_floor`): the function has floated up past where its parts put it, and belongs lower
+- Complexity above its level's ceiling → **ceiling violation** (`v2_cc_level`): the function holds more than one step for this level, and needs decomposition
 
-A level whose band starts at the simplest possible function has nothing that can fall below it; gravity fires at a level whose band starts higher. The statistics file shows which levels those are.
-
-Gravity prevents the LLM from floating simple functions up to a higher level with looser limits. The question at every function is not "can this go here?" but "must this go lower?"
+Gravity is decided by composition, not by a lower complexity bound: a one-line function that joins simple functions belongs in composed.py, and in assembled.py it is flagged. It prevents the LLM from floating functions up to a higher level with looser limits. The question at every function is not "can this go here?" but "must this go lower?"
 
 ---
 
@@ -208,7 +206,7 @@ Classification is deterministic from (filename, zone). Layout: `logic/{zone}/{mo
 
 Entry points are recognised by filename, wherever the file lies.
 
-A file with no level has no complexity band. `__init__.py` in a logic zone keeps its zone's checks. Any other filename a logic zone does not use — `orchestrate.py` in pure/, `composed.py` in orchestrate/, a name of the author's own — is an unknown file in that zone and a layout finding.
+A file with no level has no complexity ceiling and no composition floor. `__init__.py` in a logic zone keeps its zone's checks. Any other filename a logic zone does not use — `orchestrate.py` in pure/, `composed.py` in orchestrate/, a name of the author's own — is an unknown file in that zone and a layout finding.
 
 ### Zone from Path
 
@@ -235,11 +233,11 @@ A file in no zone takes the `v2.outside` row of `GLEIPNIR_MATRIX.md`: the layout
 
 **Level ordering** — The LLM cannot build object-like clusters because same-level imports are impossible. `source > target` is a total order — the monolith topology cannot form because it requires lateral edges. Structure at L0 is naturally accessible from every logic level (L1+) without special cases.
 
-**Orchestrate/ as formal zone** — Orchestration logic has a legal home of its own. Its complexity band allows necessary wiring while preventing logic accumulation.
+**Orchestrate/ as formal zone** — Orchestration logic has a legal home of its own. Its complexity ceiling allows necessary wiring while preventing logic accumulation.
 
 **Transform isolation** — Shape conversion code is severed from both pure/ and impure/. The LLM cannot use transforms as building blocks for monolith reconstruction because they're behind a wall only orchestrate/ can reach.
 
-**Complexity bands** — Every function's complexity must fall inside its level's band. The ceiling keeps branching logic out of the low levels; the floor keeps trivial functions out of a level whose band starts higher.
+**Composition floor and complexity ceiling** — A function sits one level above what it uses, so nothing floats up to a level its parts do not put it at; the ceiling keeps branching logic out of the low levels.
 
 **Two-rule simplicity** — Instead of memorizing a lookup table, the LLM internalizes one numeric comparison and a small zone visibility table. The rules are simple enough to follow without degradation over long contexts.
 
@@ -252,8 +250,8 @@ The checks that carry this architecture. Which check runs on which classificatio
 1. **Level import violation** — target level is not strictly lower than the source level
 2. **Zone import violation** — the source zone does not reach the target zone (the Rule 2 table): pure importing outside pure, transform importing outside transform, impure importing transform or orchestrate. A structure target passes on level alone
 3. **Layout violation** — a file in no zone, a file in a logic zone under a filename that zone does not use, or an import of a module that lies in a zone at no level
-4. **Ceiling violation** — function complexity is above the level's band
-5. **Gravity violation** — function complexity is below the level's band (function must be pushed down)
+4. **Ceiling violation** — function complexity is above the level's ceiling
+5. **Gravity violation** — the function sits higher than one level above what it uses (function must be pushed down)
 6. **Structure violation** — a function, a method or a module-level data constant in structure/, a class without a permitted base, or an import from outside the structure boundary
 7. **Constant in logic violation** — module-level data constant in a logic module. A dispatch file holds typed dispatch tables and nothing else
 

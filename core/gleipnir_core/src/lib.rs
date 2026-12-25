@@ -467,17 +467,21 @@ mod tests {
     }
 
     #[test]
-    fn for_v2_l2_cc_bounds() {
-        let config = CheckConfig::for_v2(Level::L2, Zone::Pure, &STATISTICS);
-        assert_eq!(config.min_cc, 1);
-        assert_eq!(config.max_cc, 3);
+    fn for_v2_l2_cc_ceiling() {
+        assert_eq!(CheckConfig::for_v2(Level::L2, Zone::Pure, &STATISTICS).max_cc, 3);
     }
 
     #[test]
-    fn for_v2_l4_cc_bounds() {
-        let config = CheckConfig::for_v2(Level::L4, Zone::Pure, &STATISTICS);
-        assert_eq!(config.min_cc, 4);
-        assert_eq!(config.max_cc, 8);
+    fn for_v2_l4_cc_ceiling() {
+        assert_eq!(CheckConfig::for_v2(Level::L4, Zone::Pure, &STATISTICS).max_cc, 8);
+    }
+
+    #[test]
+    fn the_statistics_hold_no_lower_complexity_bound() {
+        // How low a function belongs is decided by what it is made of (v2_composition_floor);
+        // a lower bound in the file would be a number nothing reads.
+        let bounds: Vec<&str> = STATISTICS_TOML.lines().filter(|line| line.trim_start().starts_with("min_cc")).collect();
+        assert!(bounds.is_empty(), "{bounds:?}");
     }
 
     #[test]
@@ -490,7 +494,6 @@ mod tests {
             assert_eq!(transform.max_cc, max_cc, "{level:?} max_cc");
             assert_eq!(transform.max_nesting_depth, max_nesting_depth, "{level:?} max_nesting_depth");
             assert_eq!(transform.max_function_lines, base.max_function_lines, "{level:?} lines inherit");
-            assert_eq!(transform.min_cc, base.min_cc, "{level:?} min_cc inherits");
         }
     }
 
@@ -509,7 +512,6 @@ mod tests {
     fn for_v2_transform_without_override_equals_base() {
         let base = CheckConfig::for_v2(Level::L5, Zone::Pure, &STATISTICS);
         let transform = CheckConfig::for_v2(Level::L5, Zone::Transform, &STATISTICS);
-        assert_eq!(transform.min_cc, base.min_cc);
         assert_eq!(transform.max_cc, base.max_cc);
         assert_eq!(transform.max_nesting_depth, base.max_nesting_depth);
         assert_eq!(transform.max_function_lines, base.max_function_lines);
@@ -517,11 +519,9 @@ mod tests {
     }
 
     #[test]
-    fn for_v2_outside_has_no_cc_band_and_l8_has_one() {
-        let outside = CheckConfig::for_v2(Level::Outside, Zone::Outside, &STATISTICS);
-        assert_eq!((outside.min_cc, outside.max_cc), (0, usize::MAX));
-        let entry_point = CheckConfig::for_v2(Level::L8, Zone::Orchestrate, &STATISTICS);
-        assert_eq!((entry_point.min_cc, entry_point.max_cc), (1, 2));
+    fn for_v2_outside_has_no_cc_ceiling_and_l8_has_one() {
+        assert_eq!(CheckConfig::for_v2(Level::Outside, Zone::Outside, &STATISTICS).max_cc, usize::MAX);
+        assert_eq!(CheckConfig::for_v2(Level::L8, Zone::Orchestrate, &STATISTICS).max_cc, 2);
     }
 
     #[test]

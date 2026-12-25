@@ -1255,6 +1255,163 @@ pub fn check_no_same_file_calls(source: &ParsedSource, _config: &CheckConfig) ->
 }
 
 // -------------------------------------------------------------------------
+// v2_composition_floor
+// -------------------------------------------------------------------------
+
+/// The levels a function can live at in the pure, impure and transform zones. Dispatch
+/// (L3) holds tables, not functions.
+const FUNCTION_LEVELS: [Level; 4] = [Level::L1, Level::L2, Level::L4, Level::L5];
+
+/// Detect a function that sits above what it is made of.
+///
+/// A function belongs one level above the highest-level thing it uses, at the lowest
+/// level whose complexity ceiling it fits under. A function in a higher file has
+/// floated up past where its parts put it.
+pub fn check_v2_composition_floor(source: &ParsedSource, _config: &CheckConfig) -> Vec<Violation> {
+    let classification = classify::classify_file_v2(source.file_path);
+    let file_ordinal = match classification.level.ordinal() {
+        Some(ordinal) if FUNCTION_LEVELS.contains(&classification.level) => ordinal,
+        _ => return Vec::new(),
+    };
+    if !matches!(classification.zone, Zone::Pure | Zone::Impure | Zone::Transform) {
+        return Vec::new();
+    }
+    let bytes = source.source_bytes;
+    let root = source.tree.root_node();
+    let levels = imported_levels(root, source.file_path, bytes);
+    let same_file = module_function_names(root, bytes);
+    let mut violations = Vec::new();
+    let mut cursor = root.walk();
+    for statement in root.named_children(&mut cursor) {
+        let Some(function) = unwrap_function(statement) else { continue };
+        let own_name = node_field(function, "name").map(|name| node_text(name, bytes)).unwrap_or("");
+        // A function of the same file sits at the file's level: using one puts the caller a
+        // level above it. The sideways call itself is no_same_file_calls' finding.
+        let uses_same_file = uses_any_name(statement, &same_file, own_name, bytes);
+        let imported_floor = used_level_floor(statement, &levels, bytes);
+        let floor = if uses_same_file { imported_floor.max(file_ordinal) } else { imported_floor };
+        let complexity = crate::checks_py::style::cyclomatic_complexity(function, bytes);
+        let Some(lowest) = lowest_home(floor, complexity, classification.zone) else { continue };
+        if file_ordinal > lowest {
+            let name = node_field(function, "name").map(|name| node_text(name, bytes)).unwrap_or("<unknown>");
+            violations.push(violation(
+                node_line(function),
+                format!("{name}() sits above what it is made of — belongs at a lower level"),
+            ));
+        }
+    }
+    violations
+}
+
+/// The lowest function level above `floor` whose complexity ceiling `complexity` fits under.
+fn lowest_home(floor: u8, complexity: usize, zone: Zone) -> Option<u8> {
+    FUNCTION_LEVELS.iter().find_map(|&level| {
+        let ordinal = level.ordinal()?;
+        let ceiling = CheckConfig::for_v2(level, zone, &crate::STATISTICS).max_cc;
+        (ordinal > floor && complexity <= ceiling).then_some(ordinal)
+    })
+}
+
+/// How a file refers to what it imports from the project: names bound to a level, and
+/// modules imported whole, used through their dotted chain.
+struct ImportedLevels {
+    names: Vec<(String, u8)>,
+    chains: Vec<(String, u8)>,
+}
+
+/// The level of a project module, by its dotted path; None for one outside the layout.
+fn module_level(dotted: &str) -> Option<u8> {
+    classify::classify_import_path(dotted).and_then(|found| found.level.ordinal())
+}
+
+/// The level every project name a file imports stands at.
+fn imported_levels(root: tree_sitter::Node, file_path: &str, source: &[u8]) -> ImportedLevels {
+    let mut levels = ImportedLevels { names: Vec::new(), chains: Vec::new() };
+    for statement in find_nodes_by_type(root, "import_from_statement") {
+        let (module, depth) = extract_module_info(statement, source);
+        let dotted = if depth > 0 {
+            crate::checks_py::imports::resolve_relative_import(file_path, &module, depth)
+        } else {
+            module
+        };
+        let mut cursor = statement.walk();
+        let bound: Vec<_> = statement.children_by_field_name("name", &mut cursor).collect();
+        for (original, local) in bound.into_iter().filter_map(|name| original_and_local(name, source)) {
+            // `from pkg.logic.pure.x import simple` imports a module, named by its level file.
+            let target = if LEVEL_MODULE_NAMES.contains(&original.as_str()) { format!("{dotted}.{original}") } else { dotted.to_string() };
+            if let Some(level) = module_level(&target) {
+                levels.names.push((local, level));
+            }
+        }
+    }
+    for statement in find_nodes_by_type(root, "import_statement") {
+        let mut cursor = statement.walk();
+        let bound: Vec<_> = statement.children_by_field_name("name", &mut cursor).collect();
+        for (original, local) in bound.into_iter().filter_map(|name| original_and_local(name, source)) {
+            let Some(level) = module_level(&original) else { continue };
+            if original == local {
+                levels.chains.push((format!("{original}."), level));
+            } else {
+                levels.names.push((local, level));
+            }
+        }
+    }
+    levels
+}
+
+/// The name an import binds and the name it binds it to: `a as b` → (a, b), `a` → (a, a).
+fn original_and_local(imported: tree_sitter::Node, source: &[u8]) -> Option<(String, String)> {
+    match imported.kind() {
+        "dotted_name" => Some((node_text(imported, source).to_string(), node_text(imported, source).to_string())),
+        "aliased_import" => Some((
+            node_text(node_field(imported, "name")?, source).to_string(),
+            node_text(node_field(imported, "alias")?, source).to_string(),
+        )),
+        _ => None,
+    }
+}
+
+/// The highest level among the imported project names a definition uses; 0 when it
+/// uses none.
+fn used_level_floor(definition: tree_sitter::Node, levels: &ImportedLevels, source: &[u8]) -> u8 {
+    let mut floor = 0;
+    for identifier in find_nodes_by_type(definition, "identifier") {
+        if is_attribute_or_keyword_name(identifier) {
+            continue;
+        }
+        let name = node_text(identifier, source);
+        let found = levels.names.iter().filter(|(local, _)| local == name).map(|(_, level)| *level);
+        floor = found.fold(floor, u8::max);
+    }
+    for attribute in find_nodes_by_type(definition, "attribute") {
+        let chain = node_text(attribute, source);
+        let found = levels.chains.iter().filter(|(prefix, _)| chain.starts_with(prefix.as_str())).map(|(_, level)| *level);
+        floor = found.fold(floor, u8::max);
+    }
+    floor
+}
+
+/// Whether a definition references any of the names, other than its own.
+fn uses_any_name(definition: tree_sitter::Node, names: &[&str], own_name: &str, source: &[u8]) -> bool {
+    find_nodes_by_type(definition, "identifier").into_iter().any(|identifier| {
+        let name = node_text(identifier, source);
+        name != own_name && !is_attribute_or_keyword_name(identifier) && names.contains(&name)
+    })
+}
+
+/// Whether an identifier is the attribute side of `obj.attr` or the name of a keyword
+/// argument: positions where it names nothing the file imports.
+fn is_attribute_or_keyword_name(identifier: tree_sitter::Node) -> bool {
+    let Some(parent) = identifier.parent() else { return false };
+    let field = match parent.kind() {
+        "attribute" => "attribute",
+        "keyword_argument" => "name",
+        _ => return false,
+    };
+    parent.child_by_field_name(field).is_some_and(|named| named.id() == identifier.id())
+}
+
+// -------------------------------------------------------------------------
 // no_isinstance_ladder
 // -------------------------------------------------------------------------
 
@@ -2469,6 +2626,119 @@ mod tests {
     fn calls_that_leave_the_file_are_ok() {
         let code = "from pkg.logic.pure.plan.primitive import keep\n\n\ndef complete(surveys: Surveys) -> Surveys:\n    return keep(surveys)\n\n\ndef held(surveys: Surveys) -> Surveys:\n    return surveys.complete()\n\n\ndef walk(node: Node) -> Node:\n    return walk(node.parent)\n";
         assert!(same_file_calls(code).is_empty(), "an import, a method of the same name, and a self-call");
+    }
+
+    // -- v2_composition_floor --
+
+    fn floor_findings(code: &str, path: &str) -> Vec<String> {
+        let parsed = parse_with_path(code, path);
+        let classification = classify::classify_file_v2(path);
+        let config = CheckConfig::for_v2(classification.level, classification.zone, &crate::STATISTICS);
+        check_v2_composition_floor(&parsed, &config).into_iter().map(|viol| viol.message).collect()
+    }
+
+    const PURE_COMPOSED: &str = "/project/src/pkg/logic/pure/plan/composed.py";
+    const PURE_SIMPLE: &str = "/project/src/pkg/logic/pure/plan/simple.py";
+    const PURE_ASSEMBLED: &str = "/project/src/pkg/logic/pure/plan/assembled.py";
+    const PURE_PRIMITIVE: &str = "/project/src/pkg/logic/pure/plan/primitive.py";
+
+    #[test]
+    fn a_combiner_of_simple_functions_belongs_in_composed() {
+        // The specimen: draupnir's model_targets, one line joining a primitive and a simple function.
+        let code = "from pkg.logic.pure.model_locate.primitive import input_target\nfrom pkg.logic.pure.model_locate.simple import tool_targets\n\ndef model_targets(paths: Paths) -> Targets:\n    return (input_target(paths),) + tool_targets(paths)\n";
+        assert!(floor_findings(code, PURE_COMPOSED).is_empty());
+    }
+
+    #[test]
+    fn a_function_that_uses_only_primitives_is_flagged_in_composed() {
+        let code = "from pkg.logic.pure.plan.primitive import keep\n\ndef complete(surveys: Surveys) -> Surveys:\n    return keep(surveys)\n";
+        assert_eq!(floor_findings(code, PURE_COMPOSED), vec!["complete() sits above what it is made of — belongs at a lower level"]);
+    }
+
+    #[test]
+    fn a_combiner_of_simple_functions_is_flagged_in_assembled() {
+        // The hole a complexity floor cannot see: assembled accepts any short function.
+        let code = "from pkg.logic.pure.plan.simple import first, second\n\ndef both(site: Site) -> Pair:\n    return Pair(one=first(site), two=second(site))\n";
+        assert_eq!(floor_findings(code, PURE_ASSEMBLED).len(), 1);
+    }
+
+    #[test]
+    fn a_combiner_of_composed_functions_belongs_in_assembled() {
+        let code = "from pkg.logic.pure.grant_derive.composed import derive_grants, derive_implicit\n\ndef all_grants(spec: Spec) -> Grants:\n    return derive_implicit(spec, derive_grants(spec))\n";
+        assert!(floor_findings(code, PURE_ASSEMBLED).is_empty());
+    }
+
+    #[test]
+    fn a_leaf_that_uses_no_project_function_is_flagged_in_simple() {
+        let code = "def overlap(first: str, second: str) -> bool:\n    return first.startswith(second)\n";
+        assert_eq!(floor_findings(code, PURE_SIMPLE).len(), 1);
+        assert!(floor_findings(code, PURE_PRIMITIVE).is_empty());
+    }
+
+    #[test]
+    fn complexity_above_a_lower_ceiling_raises_the_floor() {
+        // Uses no project function, but branches past simple's ceiling: composed is its lowest home.
+        let code = "def pick(value: int, other: int, third: int) -> int:\n    if value > 1:\n        return 1\n    if other > 2:\n        return 2\n    if third > 3:\n        return 3\n    if value > other:\n        return 4\n    return 0\n";
+        assert!(floor_findings(code, PURE_COMPOSED).is_empty());
+    }
+
+    #[test]
+    fn using_a_dispatch_table_puts_a_function_in_composed() {
+        let code = "from pkg.logic.pure.render.dispatch import RENDERERS\n\ndef render(outcome: Outcome) -> str:\n    return RENDERERS[type(outcome)](outcome)\n";
+        assert!(floor_findings(code, PURE_COMPOSED).is_empty());
+        assert_eq!(floor_findings(code, PURE_ASSEMBLED).len(), 1);
+    }
+
+    #[test]
+    fn a_module_imported_as_a_name_counts_at_its_level() {
+        for code in [
+            "from pkg.logic.pure.model_locate import simple\n\ndef model_targets(paths: Paths) -> Targets:\n    return simple.tool_targets(paths)\n",
+            "import pkg.logic.pure.model_locate.simple as locate\n\ndef model_targets(paths: Paths) -> Targets:\n    return locate.tool_targets(paths)\n",
+            "from .simple import tool_targets\n\ndef model_targets(paths: Paths) -> Targets:\n    return tool_targets(paths)\n",
+        ] {
+            assert!(floor_findings(code, PURE_COMPOSED).is_empty(), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_call_to_a_function_of_the_same_file_counts_at_the_file_s_level() {
+        // The specimens: terrain-album's derive_outline and draupnir's build_then_nested join
+        // functions of their own simple.py. They belong a level up, not down; the sideways call
+        // is no_same_file_calls' finding, and the floor must not point the other way.
+        let code = "def tight(box: Box) -> Box:\n    return box\n\ndef widen(box: Box) -> Box:\n    return box\n\ndef derive_outline(box: Box) -> Box:\n    return widen(tight(box))\n";
+        assert!(floor_findings(code, PURE_SIMPLE).iter().all(|found| !found.starts_with("derive_outline")), "{:?}", floor_findings(code, PURE_SIMPLE));
+        // tight and widen use nothing, and are still told they belong lower.
+        assert_eq!(floor_findings(code, PURE_SIMPLE).len(), 2);
+    }
+
+    #[test]
+    fn a_function_calling_itself_is_not_raised_by_its_own_name() {
+        let code = "def walk(node: Node) -> Node:\n    return walk(node.parent)\n";
+        assert_eq!(floor_findings(code, PURE_SIMPLE).len(), 1);
+    }
+
+    #[test]
+    fn structure_and_third_party_names_do_not_raise_the_floor() {
+        let code = "from pydantic import BaseModel\nfrom pkg.structure.model.page import Page\n\ndef title(page: Page) -> str:\n    return page.title\n";
+        assert!(floor_findings(code, PURE_PRIMITIVE).is_empty());
+        assert_eq!(floor_findings(code, PURE_SIMPLE).len(), 1);
+    }
+
+    #[test]
+    fn the_matrix_runs_the_floor_in_logic_levels_and_not_in_orchestrate_or_structure() {
+        let code = b"def overlap(first: str, second: str) -> bool:\n    return first.startswith(second)\n";
+        let fired_in = |file_path: &str| {
+            crate::run_checks_v2(file_path, code)
+                .expect("the source parses")
+                .iter()
+                .any(|viol| viol.check_name == "v2_composition_floor")
+        };
+        assert!(fired_in(PURE_COMPOSED));
+        assert!(fired_in("/project/src/pkg/logic/impure/survey/simple.py"));
+        assert!(fired_in("/project/src/pkg/logic/transform/reshape/composed.py"));
+        assert!(!fired_in("/project/src/pkg/logic/orchestrate/run/orchestrate.py"));
+        assert!(!fired_in("/project/src/pkg/structure/model/page.py"));
+        assert!(!fired_in("/project/src/pkg/cli.py"));
     }
 
     // -- no_isinstance_ladder --

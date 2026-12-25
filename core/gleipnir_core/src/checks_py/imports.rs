@@ -767,7 +767,7 @@ pub fn check_no_direct_file_io(source: &ParsedSource, _config: &CheckConfig) -> 
 /// For `from .sibling import foo` in `/project/src/pkg/logic/pure/simple/module.py`,
 /// the relative part `.sibling` resolves against the directory containing module.py.
 /// Level 1 = same directory, level 2 = parent directory, etc.
-fn resolve_relative_import(source_path: &str, module: &str, level: usize) -> String {
+pub(crate) fn resolve_relative_import(source_path: &str, module: &str, level: usize) -> String {
     let parts: Vec<&str> = source_path.split('/').collect();
     // Strip filename, then go up `level` directories
     let dir_parts = if parts.len() > level {

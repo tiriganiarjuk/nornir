@@ -150,6 +150,7 @@ entry in `gleipnir_messages.toml`; the crate does not compile otherwise.
 | unknown_file_in_zone     |  🔴   |  🔴   |  🔴   |   🔴   |  🔴   |  🔴   |   🔴   |  🔴   |   🔴   |  🔴   |   🔴   |  🔴   |   🔴    |  🔴   |  ⚫  |
 | file_in_no_zone          |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  🟠   |
 | v2_cc_level              |  🟠   |  🟠   |  🟠   |   🟠   |  🟠   |  🟠   |   🟠   |  🟠   |   🟠   |  🟠   |   🟠   |  🟠   |   🟠    |  🟠   |  ⚫  |
+| v2_composition_floor     |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  🟠   |  ⚫  |  🟠   |  ⚫  |  🟠   |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |
 | no_methods_in_classes    |  🟠   |  🟠   |  🟠   |   🟠   |  🟠   |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |
 | v2_structure_no_logic    |  🟠   |  🟠   |  🟠   |   🟠   |  🟠   |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |
 | v2_structure_bases       |  🟠   |  🟠   |  🟠   |   🟠   |  🟠   |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |  ⚫  |

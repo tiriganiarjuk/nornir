@@ -175,7 +175,7 @@ pub struct CheckConfig {
     pub min_param_length: usize,
     pub max_function_imports: usize,
     pub max_other_imports: usize,
-    pub min_cc: usize,
+    /// The ceiling of a v2 level's cyclomatic complexity; usize::MAX where there is none.
     pub max_cc: usize,
     pub min_functions_for_pub_check: usize,
 }
@@ -221,11 +221,9 @@ impl CheckConfig {
         let override_values = v2_entry.map(|e| &e.values);
         let mut config = Self::resolve(override_values, &stats.defaults);
         if let Some(entry) = v2_entry {
-            config.min_cc = entry.min_cc.unwrap_or(0);
             config.max_cc = entry.max_cc.unwrap_or(usize::MAX);
         }
         if level == Level::Outside {
-            config.min_cc = 0;
             config.max_cc = usize::MAX;
         }
         // Apply zone-specific overrides (e.g. [v2.transform.l2])
@@ -233,9 +231,6 @@ impl CheckConfig {
             if let Some(zone_entry) = stats.v2_zone_override(zone, level_key) {
                 if let Some(cc) = zone_entry.max_cc {
                     config.max_cc = cc;
-                }
-                if let Some(cc) = zone_entry.min_cc {
-                    config.min_cc = cc;
                 }
                 if let Some(nd) = zone_entry.values.max_nesting_depth {
                     config.max_nesting_depth = nd;
@@ -270,7 +265,6 @@ impl CheckConfig {
             min_param_length: get(|v| v.min_param_length),
             max_function_imports: get(|v| v.max_function_imports),
             max_other_imports: get(|v| v.max_other_imports),
-            min_cc: 0,
             max_cc: usize::MAX,
             min_functions_for_pub_check: get(|v| v.min_functions_for_pub_check),
         }
@@ -333,10 +327,9 @@ pub struct StatisticValues {
     pub min_functions_for_pub_check: Option<usize>,
 }
 
-/// V2 level entry: standard values plus CC bounds.
+/// V2 level entry: standard values plus the complexity ceiling.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct V2LevelEntry {
-    pub min_cc: Option<usize>,
     pub max_cc: Option<usize>,
     #[serde(flatten)]
     pub values: StatisticValues,
