@@ -9,3 +9,6 @@ crate-type = ["rlib"]
 [dependencies]
 path_core = { path = "../../core/path_core" }
 error_core = { path = "../../core/error_core" }
+
+[dev-dependencies]
+schemas_embedded = { path = "../schemas_embedded" }

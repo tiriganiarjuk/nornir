@@ -58,7 +58,7 @@ mod tests {
     use std::path::PathBuf;
 
     static SCHEMA: EmbeddedValidator = EmbeddedValidator::new(
-        r#"{"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}, "source": {"type": "string", "format": "path_exists_absolute"}}}"#,
+        r#"{"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}, "source": {"type": "string", "format": "exists"}}}"#,
         "test-gate",
     );
 

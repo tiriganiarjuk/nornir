@@ -1,9 +1,11 @@
-//! Extract `path_exists_absolute` fields from data using schema as a map.
+//! Extract the paths that must exist from data, using the schema as a map.
 //!
 //! Pure function — no filesystem access, extraction only. Walks the schema
-//! recursively through `properties`, `allOf`, `oneOf`, `anyOf`, `if/then/else`,
-//! and `items` to find all fields annotated with `format: path_exists_absolute`,
-//! then extracts the corresponding values from the data using JSON pointers.
+//! recursively through `$ref`, `properties`, `allOf`, `oneOf`, `anyOf`,
+//! `if/then/else`, and `items` to find every field whose `format` says its path
+//! must exist, then extracts the corresponding values from the data using JSON
+//! pointers. The formats are the ones Verdandi's `element` files declare: `exists`,
+//! and `exists_schema` for a path to a JSON Schema file.
 //!
 //! Also the two rules about paths every tool shares: what makes a name one
 //! plain path segment (`validate_path_segment`), and where the ai home is under
@@ -12,12 +14,13 @@
 use error_core::{PathField, SchemaError};
 use serde_json::Value;
 
-/// Extract all path fields annotated with `format: path_exists_absolute` from
-/// the data, using the schema as a map to locate them.
+/// Extract every path field whose `format` says the path must exist, using the
+/// schema as a map to locate them in the data.
 ///
-/// Returns a `Vec<PathField>` containing each field's JSON pointer and value.
-/// Fields that exist in the schema but are missing from the data are silently
-/// skipped (the schema validator catches missing required fields separately).
+/// Returns a `Vec<PathField>` containing each field's JSON pointer and value, each
+/// field once. Fields that exist in the schema but are missing from the data are
+/// silently skipped (the schema validator catches missing required fields
+/// separately). A `$ref` that leads nowhere in the schema is an error.
 pub fn extract_path_fields(
     schema_json: &str,
     data_json: &str,
@@ -28,28 +31,64 @@ pub fn extract_path_fields(
         .map_err(|e| SchemaError::InvalidInput(format!("Invalid data JSON: {}", e)))?;
 
     let mut fields = Vec::new();
-    walk_schema(&schema, &data, "", &mut fields);
+    walk_schema(&schema, &schema, &data, "", &mut fields)?;
     Ok(fields)
 }
 
 /// Recursively walk the schema, accumulating path fields found in the data.
-fn walk_schema(schema: &Value, data: &Value, pointer: &str, fields: &mut Vec<PathField>) {
+/// `root` is the whole schema document, which a `$ref` points into. A branch ends
+/// where the data does, so a schema that refers to itself ends with its data.
+fn walk_schema(
+    root: &Value,
+    schema: &Value,
+    data: &Value,
+    pointer: &str,
+    fields: &mut Vec<PathField>,
+) -> Result<(), SchemaError> {
     let schema_map = match schema.as_object() {
         Some(m) => m,
-        None => return,
+        None => return Ok(()),
     };
-
-    if try_extract_leaf(schema_map, data, pointer, fields) {
-        return;
+    if resolve_pointer(data, pointer).is_none() {
+        return Ok(());
     }
 
-    walk_properties(schema_map, data, pointer, fields);
-    walk_combinators(schema_map, data, pointer, fields);
-    walk_conditionals(schema_map, data, pointer, fields);
-    walk_items(schema_map, data, pointer, fields);
+    if try_extract_leaf(schema_map, data, pointer, fields) {
+        return Ok(());
+    }
+
+    walk_reference(root, schema_map, data, pointer, fields)?;
+    walk_properties(root, schema_map, data, pointer, fields)?;
+    walk_combinators(root, schema_map, data, pointer, fields)?;
+    walk_conditionals(root, schema_map, data, pointer, fields)?;
+    walk_items(root, schema_map, data, pointer, fields)
 }
 
-/// If this schema node is a path leaf (format: path_exists_absolute), extract the value.
+/// Whether a schema `format` says the path it marks must exist.
+fn path_must_exist(format: &str) -> bool {
+    matches!(format, "exists" | "exists_schema")
+}
+
+/// Walk `$ref` — same pointer, the definition the reference names in this schema.
+fn walk_reference(
+    root: &Value,
+    schema_map: &serde_json::Map<String, Value>,
+    data: &Value,
+    pointer: &str,
+    fields: &mut Vec<PathField>,
+) -> Result<(), SchemaError> {
+    let reference = match schema_map.get("$ref").and_then(|v| v.as_str()) {
+        Some(r) => r,
+        None => return Ok(()),
+    };
+    let definition = reference
+        .strip_prefix('#')
+        .and_then(|target| root.pointer(target))
+        .ok_or_else(|| SchemaError::InvalidInput(format!("$ref leads nowhere in this schema: {reference}")))?;
+    walk_schema(root, definition, data, pointer, fields)
+}
+
+/// If this schema node marks a path that must exist, extract the value, once per field.
 /// Returns true if it was a leaf (caller should stop recursing).
 fn try_extract_leaf(
     schema_map: &serde_json::Map<String, Value>,
@@ -61,11 +100,14 @@ fn try_extract_leaf(
         Some(f) => f,
         None => return false,
     };
-    if fmt != "path_exists_absolute" {
+    if !path_must_exist(fmt) {
         return false;
     }
     if let Some(Value::String(path_value)) = resolve_pointer(data, pointer) {
         let json_pointer = if pointer.is_empty() { "/" } else { pointer };
+        if fields.iter().any(|field| field.json_pointer == json_pointer) {
+            return true;
+        }
         fields.push(PathField {
             json_pointer: json_pointer.to_string(),
             value: path_value.to_string(),
@@ -76,84 +118,92 @@ fn try_extract_leaf(
 
 /// Walk `properties` — each property gets a child pointer segment.
 fn walk_properties(
+    root: &Value,
     schema_map: &serde_json::Map<String, Value>,
     data: &Value,
     pointer: &str,
     fields: &mut Vec<PathField>,
-) {
+) -> Result<(), SchemaError> {
     let props = match schema_map.get("properties").and_then(|v| v.as_object()) {
         Some(p) => p,
-        None => return,
+        None => return Ok(()),
     };
     for (key, prop_schema) in props {
         let child_pointer = format!("{}/{}", pointer, key);
-        walk_schema(prop_schema, data, &child_pointer, fields);
+        walk_schema(root, prop_schema, data, &child_pointer, fields)?;
     }
+    Ok(())
 }
 
 /// Walk `allOf`, `oneOf`, `anyOf` — same pointer, multiple sub-schemas.
 fn walk_combinators(
+    root: &Value,
     schema_map: &serde_json::Map<String, Value>,
     data: &Value,
     pointer: &str,
     fields: &mut Vec<PathField>,
-) {
+) -> Result<(), SchemaError> {
     for key in &["allOf", "oneOf", "anyOf"] {
         if let Some(Value::Array(schemas)) = schema_map.get(*key) {
             for sub_schema in schemas {
-                walk_schema(sub_schema, data, pointer, fields);
+                walk_schema(root, sub_schema, data, pointer, fields)?;
             }
         }
     }
+    Ok(())
 }
 
 /// Walk `if/then/else` — same pointer through conditional branches.
 fn walk_conditionals(
+    root: &Value,
     schema_map: &serde_json::Map<String, Value>,
     data: &Value,
     pointer: &str,
     fields: &mut Vec<PathField>,
-) {
+) -> Result<(), SchemaError> {
     if let Some(then_schema) = schema_map.get("then") {
-        walk_schema(then_schema, data, pointer, fields);
+        walk_schema(root, then_schema, data, pointer, fields)?;
     }
     if let Some(else_schema) = schema_map.get("else") {
-        walk_schema(else_schema, data, pointer, fields);
+        walk_schema(root, else_schema, data, pointer, fields)?;
     }
+    Ok(())
 }
 
 /// Walk `items` — each array element gets an indexed pointer segment.
 fn walk_items(
+    root: &Value,
     schema_map: &serde_json::Map<String, Value>,
     data: &Value,
     pointer: &str,
     fields: &mut Vec<PathField>,
-) {
+) -> Result<(), SchemaError> {
     let items_schema = match schema_map.get("items") {
         Some(s) => s,
-        None => return,
+        None => return Ok(()),
     };
     let data_items = match resolve_pointer(data, pointer).and_then(|v| v.as_array()) {
         Some(arr) => arr,
-        None => return,
+        None => return Ok(()),
     };
     match items_schema {
         Value::Object(_) => {
             for (i, _item) in data_items.iter().enumerate() {
                 let item_pointer = format!("{}/{}", pointer, i);
-                walk_schema(items_schema, data, &item_pointer, fields);
+                walk_schema(root, items_schema, data, &item_pointer, fields)?;
             }
         }
         Value::Array(item_schemas) => {
             for (i, item_schema) in item_schemas.iter().enumerate() {
                 if i < data_items.len() {
                     let item_pointer = format!("{}/{}", pointer, i);
-                    walk_schema(item_schema, data, &item_pointer, fields);
+                    walk_schema(root, item_schema, data, &item_pointer, fields)?;
                 }
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Resolve a JSON pointer path against a Value.
@@ -233,7 +283,7 @@ mod tests {
             "properties": {
                 "config_path": {
                     "type": "string",
-                    "format": "path_exists_absolute"
+                    "format": "exists"
                 }
             }
         }"#;
@@ -257,7 +307,7 @@ mod tests {
                             "properties": {
                                 "input_schema": {
                                     "type": "string",
-                                    "format": "path_exists_absolute"
+                                    "format": "exists"
                                 }
                             }
                         }
@@ -284,7 +334,7 @@ mod tests {
                     "properties": {
                         "path_a": {
                             "type": "string",
-                            "format": "path_exists_absolute"
+                            "format": "exists"
                         }
                     }
                 },
@@ -292,7 +342,7 @@ mod tests {
                     "properties": {
                         "path_b": {
                             "type": "string",
-                            "format": "path_exists_absolute"
+                            "format": "exists"
                         }
                     }
                 }
@@ -317,7 +367,7 @@ mod tests {
                                 "properties": {
                                     "include": {
                                         "type": "string",
-                                        "format": "path_exists_absolute"
+                                        "format": "exists"
                                     }
                                 }
                             },
@@ -352,7 +402,7 @@ mod tests {
                         "properties": {
                             "source": {
                                 "type": "string",
-                                "format": "path_exists_absolute"
+                                "format": "exists"
                             }
                         }
                     },
@@ -377,11 +427,11 @@ mod tests {
             "properties": {
                 "required_path": {
                     "type": "string",
-                    "format": "path_exists_absolute"
+                    "format": "exists"
                 },
                 "optional_path": {
                     "type": "string",
-                    "format": "path_exists_absolute"
+                    "format": "exists"
                 }
             }
         }"#;
@@ -406,11 +456,11 @@ mod tests {
                             "properties": {
                                 "security_input_schema": {
                                     "type": "string",
-                                    "format": "path_exists_absolute"
+                                    "format": "exists"
                                 },
                                 "security_output_schema": {
                                     "type": "string",
-                                    "format": "path_exists_absolute"
+                                    "format": "exists"
                                 }
                             }
                         }
@@ -424,7 +474,7 @@ mod tests {
                                 "properties": {
                                     "tool_config": {
                                         "type": "string",
-                                        "format": "path_exists_absolute"
+                                        "format": "exists"
                                     }
                                 }
                             },
@@ -444,7 +494,7 @@ mod tests {
                                         "properties": {
                                             "include": {
                                                 "type": "string",
-                                                "format": "path_exists_absolute"
+                                                "format": "exists"
                                             }
                                         }
                                     },
@@ -487,6 +537,49 @@ mod tests {
         assert!(values.contains(&"/config/tools.json"));
         assert!(values.contains(&"/instructions/step1.md"));
         assert!(values.contains(&"/instructions/step3.md"));
+    }
+
+    #[test]
+    fn a_field_behind_a_reference_is_found() {
+        let schema = r##"{
+            "type": "object",
+            "properties": {
+                "workspace": {"$ref": "#/$defs/existing", "description": "The workspace."},
+                "tool_schema": {"type": "string", "format": "exists_schema"}
+            },
+            "$defs": {"existing": {"type": "string", "format": "exists"}}
+        }"##;
+        let data = r#"{"workspace": "/w", "tool_schema": "/s.json"}"#;
+        let fields = extract_path_fields(schema, data).unwrap();
+        let mut values: Vec<&str> = fields.iter().map(|f| f.value.as_str()).collect();
+        values.sort_unstable();
+        assert_eq!(values, ["/s.json", "/w"]);
+    }
+
+    #[test]
+    fn a_field_two_branches_mark_is_found_once() {
+        let schema = r#"{"properties": {"path": {"anyOf": [
+            {"type": "string", "format": "exists", "pattern": "^\\./"},
+            {"type": "string", "format": "exists", "pattern": "^/"}
+        ]}}}"#;
+        let fields = extract_path_fields(schema, r#"{"path": "/p"}"#).unwrap();
+        assert_eq!(fields.len(), 1);
+    }
+
+    #[test]
+    fn a_schema_that_refers_to_itself_ends_with_its_data() {
+        let schema = r##"{
+            "properties": {"path": {"type": "string", "format": "exists"}, "child": {"$ref": "#"}}
+        }"##;
+        let fields = extract_path_fields(schema, r#"{"path": "/a", "child": {"path": "/b"}}"#).unwrap();
+        assert_eq!(fields.len(), 2);
+    }
+
+    #[test]
+    fn a_reference_that_leads_nowhere_is_an_error() {
+        let schema = r##"{"properties": {"path": {"$ref": "#/$defs/absent"}}}"##;
+        let error = extract_path_fields(schema, r#"{"path": "/p"}"#).unwrap_err();
+        assert!(error.to_string().contains("#/$defs/absent"));
     }
 
     // ── validate_path_segment ───────────────────────────────────────

@@ -7,8 +7,9 @@ use std::path::Path;
 
 use error_core::{NornirError, PathError, PathField};
 
-/// Verify that all `path_exists_absolute` fields in the data reference
-/// files that exist on the filesystem.
+/// Verify that every field the schema marks as a path that must exist names one
+/// that does. The path must be absolute: a relative one has no base here to be
+/// looked up from, so it counts as missing.
 ///
 /// Returns `Ok(())` if all paths exist; `NornirError::Path` — the `path_error`
 /// class — naming every missing one if any are missing.
@@ -17,7 +18,7 @@ pub fn verify_paths(schema_json: &str, data_json: &str) -> Result<(), NornirErro
 
     let missing: Vec<PathField> = fields
         .into_iter()
-        .filter(|f| !Path::new(&f.value).exists())
+        .filter(|f| !is_existing_absolute(Path::new(&f.value)))
         .collect();
 
     if missing.is_empty() {
@@ -27,10 +28,32 @@ pub fn verify_paths(schema_json: &str, data_json: &str) -> Result<(), NornirErro
     }
 }
 
+fn is_existing_absolute(path: &Path) -> bool {
+    path.is_absolute() && path.exists()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// The schema Draupnir compiles from Verdandi, as the gates embed it: the marker
+    /// this crate looks for is the one the real schemas carry.
+    #[test]
+    fn the_real_paths_resolved_schema_marks_the_workspace() {
+        let schema = schemas_embedded::PATHS_RESOLVED.schema_json();
+        let naming = |path: &str| format!(r#"{{"security": {{"security_paths": {{"paths_workspace": "{path}"}}}}}}"#);
+
+        let error = verify_paths(schema, &naming("/absolutely/does/not/exist")).unwrap_err();
+        assert!(error.to_string().contains("/absolutely/does/not/exist"));
+        assert!(verify_paths(schema, &naming("/")).is_ok());
+    }
+
+    #[test]
+    fn a_relative_path_counts_as_missing() {
+        let schema = r#"{"properties": {"path": {"type": "string", "format": "exists"}}}"#;
+        assert!(verify_paths(schema, r#"{"path": "."}"#).is_err());
+    }
 
     #[test]
     fn test_verify_paths_all_exist() {
@@ -45,7 +68,7 @@ mod tests {
             "properties": {
                 "path": {
                     "type": "string",
-                    "format": "path_exists_absolute"
+                    "format": "exists"
                 }
             }
         }"#;
@@ -63,7 +86,7 @@ mod tests {
             "properties": {
                 "path": {
                     "type": "string",
-                    "format": "path_exists_absolute"
+                    "format": "exists"
                 }
             }
         }"#;

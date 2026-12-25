@@ -3035,6 +3035,7 @@ version = "0.1.0"
 dependencies = [
  "error_core",
  "path_core",
+ "schemas_embedded",
 ]
 
 [[package]]

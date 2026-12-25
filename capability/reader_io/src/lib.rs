@@ -46,7 +46,7 @@ pub enum SchemaSource<'a> {
     /// `{dir}/{name}.schema.json`, loaded at call time and compiled once per process.
     Named { name: &'a str, dir: &'a str },
     /// A schema compiled into the binary. With `verify_paths`, every
-    /// `path_exists_absolute` field in the data must name a path that exists.
+    /// field the schema marks as a path that must exist has to name one that does.
     Embedded { validator: &'a EmbeddedValidator, verify_paths: bool },
 }
 
