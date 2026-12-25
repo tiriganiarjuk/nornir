@@ -3,6 +3,7 @@ mod library;
 mod model;
 mod permissions;
 mod profiles;
+mod resume;
 mod tui;
 
 use std::os::unix::process::CommandExt;
@@ -46,6 +47,14 @@ struct Cli {
     /// function's cd step). Prints nothing if the spec has no workspace.
     #[arg(long, conflicts_with_all = ["pick", "go"])]
     spec_workspace: bool,
+
+    /// Resume a session cc_launch started, with its persona's grant: the session
+    /// given, or the latest of the workspace the current directory is in. Refused
+    /// unless the session's stored prompt, its directory, the registry and its
+    /// workspace profile all agree.
+    #[arg(long, num_args = 0..=1, value_name = "SESSION_ID",
+          conflicts_with_all = ["update", "pick", "go", "spec_workspace"])]
+    resume: Option<Option<String>>,
 
     /// Flags passed through to claude (e.g., --continue, --resume)
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -93,6 +102,11 @@ fn run(arguments: Cli) -> Result<Finished, String> {
     let ai_home = write_engine::ai_home();
     let library_path = ai_home.join("control/library");
     let profiles_path = ai_home.join("control/cc_launch_profiles.toml");
+
+    if let Some(session) = &arguments.resume {
+        return resume_session(session.as_deref(), &ai_home, &profiles_path, &arguments.claude_args)
+            .map(|()| Finished::Done);
+    }
 
     let update_mode = arguments.update;
     let update_session = arguments.session;
@@ -233,6 +247,50 @@ fn resolve_update_target(
     Ok((workspace_name, session_id))
 }
 
+/// `--resume`: check the session's four records agree, then exec `claude --resume`
+/// with the persona's grant. The SessionStart hook reloads the stored prompt.
+fn resume_session(
+    session: Option<&str>,
+    ai_home: &Path,
+    profiles_path: &Path,
+    claude_args: &[String],
+) -> Result<(), String> {
+    let resume_directory = std::env::current_dir().map_err(|error| format!("get current directory: {error}"))?;
+    let session_id = match session {
+        Some(given) => given.to_string(),
+        None => latest_session_here(&resume_directory)?,
+    };
+    let profiles = profiles::load_profiles(profiles_path)?;
+    let workspaces_root = ai_home.join("control/workspaces");
+    let records = resume::gather_records(&session_id, &workspaces_root, &profiles, &resume_directory)?;
+    let agreed = match resume::agreed_resume(&records) {
+        Ok(agreed) => agreed,
+        Err(refusal) => {
+            resume::alert_refused_resume(&refusal);
+            return Err(format!("resume refused — {refusal}"));
+        }
+    };
+
+    if let Some(allow_paths) = permissions::allow_paths_for_persona(&agreed.persona) {
+        std::env::set_var("HOOK_LLM_ALLOW_PATHS", allow_paths);
+    }
+    let error = std::process::Command::new("claude")
+        .arg("--resume")
+        .arg(&session_id)
+        .args(claude_args)
+        .current_dir(&agreed.workspace_path)
+        .exec();
+    Err(format!("exec claude: {error}"))
+}
+
+/// The latest session of the workspace a directory lies in.
+fn latest_session_here(directory: &Path) -> Result<String, String> {
+    let workspace = workspace_registry::resolve_workspace_from_path(&directory.to_string_lossy())?
+        .ok_or_else(|| format!("no registered workspace for {}", directory.display()))?;
+    workspace_registry::latest_session_for_workspace(&workspace)?
+        .ok_or_else(|| format!("no session recorded for workspace {workspace}"))
+}
+
 fn exec_claude(prompt_path: &Path, state: &AppState) -> Result<(), String> {
     // Set the hook exemption env var if the selected persona carries a permission
     // (persona-bound: Tyr always, everyone else never — see permissions.rs)
@@ -256,4 +314,32 @@ fn exec_claude(prompt_path: &Path, state: &AppState) -> Result<(), String> {
     // exec replaces this process — only returns on error
     let error = command.exec();
     Err(format!("exec claude: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_takes_a_session_or_none() {
+        let given = Cli::try_parse_from(["cc_launch", "--resume", "cb6dddb9"]).unwrap();
+        assert_eq!(given.resume, Some(Some("cb6dddb9".to_string())));
+        let latest = Cli::try_parse_from(["cc_launch", "--resume"]).unwrap();
+        assert_eq!(latest.resume, Some(None));
+        let none = Cli::try_parse_from(["cc_launch"]).unwrap();
+        assert_eq!(none.resume, None);
+    }
+
+    #[test]
+    fn resume_passes_further_flags_through_to_claude() {
+        let parsed = Cli::try_parse_from(["cc_launch", "--resume", "cb6dddb9", "--", "--verbose"]).unwrap();
+        assert_eq!(parsed.claude_args, vec!["--verbose".to_string()]);
+    }
+
+    #[test]
+    fn resume_is_refused_with_another_mode() {
+        for other in ["--update", "--pick", "--go", "--spec-workspace"] {
+            assert!(Cli::try_parse_from(["cc_launch", "--resume", other]).is_err(), "{other}");
+        }
+    }
 }
