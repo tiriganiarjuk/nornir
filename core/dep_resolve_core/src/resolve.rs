@@ -6,16 +6,21 @@
 //!   a name the file imports with `from … import …` (alias-aware),
 //!   a public name of a module the file imports with `from … import *`.
 //! Anything else — builtins, locals, third-party names — is not followed.
+//!
+//! A name imported from a package is what the package's `__init__.py` binds, and
+//! where it binds no such name, the package's submodule: Python's own order. A
+//! module is followed through what is taken from it, `module.name`; where it is
+//! used by itself nothing says what is used, so everything public in it is.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use tree_sitter::Tree;
+use tree_sitter::{Node, Tree};
 
 use crate::extract::{extract_all_top_level_names, extract_symbols, find_top_level};
 use crate::order::canonical_order;
-use crate::references::collect_references;
+use crate::references::{attribute_paths, collect_references};
 use crate::ts::{
     extract_import_bindings, extract_module_info, extract_plain_import_modules,
     find_nodes_by_type, parse_python,
@@ -41,11 +46,36 @@ pub struct Target<'a> {
     pub project_root: &'a str,
 }
 
+/// The attributes Python gives every module, defined in none.
+const MODULE_ATTRIBUTES: [&str; 9] = [
+    "__cached__", "__dict__", "__doc__", "__file__", "__loader__", "__name__", "__package__", "__path__", "__spec__",
+];
+
 /// Where a name imported into a file comes from.
-#[derive(Debug, Clone)]
-struct ImportTarget {
-    file: PathBuf,
-    name: String,
+#[derive(Debug)]
+enum ImportTarget {
+    /// `name` in `file`. Where `file` binds no such name, `submodule` is what is
+    /// imported, if there is a module of that name beneath it.
+    Name { file: PathBuf, name: String, submodule: Option<PathBuf> },
+    /// A module in a directory that has no file of its own.
+    Module { file: PathBuf },
+}
+
+impl ImportTarget {
+    fn is_among(&self, names: &BTreeSet<(PathBuf, String)>) -> bool {
+        match self {
+            ImportTarget::Name { file, name, .. } => names.contains(&(file.to_path_buf(), name.to_string())),
+            ImportTarget::Module { .. } => false,
+        }
+    }
+}
+
+/// What an imported name turns out to be.
+enum Binding {
+    /// A definition, or a name nothing defines: walking it tells which.
+    Definition(Reference),
+    /// The module in this file.
+    Module(PathBuf),
 }
 
 /// A parsed file and its import table, loaded once per resolution.
@@ -53,7 +83,7 @@ struct LoadedFile {
     relative_path: String,
     source: Vec<u8>,
     tree: Tree,
-    /// local name → (file, original name), for `from … import …`
+    /// local name → where it comes from, for `from … import …`
     imports: HashMap<String, ImportTarget>,
     /// files imported with `from … import *`, in source order
     star_imports: Vec<PathBuf>,
@@ -70,6 +100,7 @@ impl LoadedFile {
 }
 
 /// A reference resolved to the symbol it names.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Reference {
     file: PathBuf,
     name: String,
@@ -111,9 +142,9 @@ where
     Ok(engine.finish(format!("{}::{name}", loaded.relative_path)))
 }
 
-/// Resolve the closure of a file's imports: every name it imports (depth 1),
-/// what those reference (depth 2), and so on. The file's own definitions are
-/// not part of the result.
+/// Resolve the closure of a file's imports: every name it imports, and what it
+/// uses of every module it imports (depth 1), what those reference (depth 2),
+/// and so on. The file's own definitions are not part of the result.
 pub fn resolve_file<F>(
     target: &Target,
     read_file: F,
@@ -125,21 +156,16 @@ where
     let mut engine = Engine::new(Path::new(target.project_root), &read_file, config);
     let target_path = PathBuf::from(target.file_path);
     let loaded = engine.load_entry(&target_path, target.source)?;
-    let mut entries: Vec<(&Path, &str)> = loaded
-        .imports
-        .values()
-        .map(|import| (import.file.as_path(), import.name.as_str()))
-        .collect();
-    let star_names: Vec<(&Path, String)> = loaded
-        .star_imports
-        .iter()
-        .filter_map(|star_file| engine.load(star_file).map(|star| (star_file.as_path(), star)))
-        .flat_map(|(star_file, star)| star.public_names().into_iter().map(move |n| (star_file, n)))
-        .collect();
-    entries.extend(star_names.iter().map(|(file, name)| (*file, name.as_str())));
+    let mut entries: Vec<Reference> = Vec::new();
+    for (local, import) in &loaded.imports {
+        entries.extend(engine.references_through(import, local, loaded.tree.root_node(), &loaded.source));
+    }
+    for star_file in &loaded.star_imports {
+        entries.extend(engine.public_references(star_file));
+    }
     entries.sort();
-    for (file, name) in entries {
-        engine.walk_symbol(file, name, 1);
+    for entry in entries {
+        engine.walk_symbol(&entry.file, &entry.name, 1);
     }
     Ok(engine.finish(loaded.relative_path.to_string()))
 }
@@ -211,16 +237,21 @@ impl<'a, F: Fn(&str) -> Option<Vec<u8>>> Engine<'a, F> {
             } else {
                 module_path
             };
-            let Some(file) = resolve_module_to_file(&dotted, self.project_root) else {
-                continue;
-            };
+            let package = resolve_module_to_file(&dotted, self.project_root);
             for binding in extract_import_bindings(node, source) {
                 if binding.local == "*" {
-                    star_imports.push(file.to_path_buf());
-                } else {
-                    let import = ImportTarget { file: file.to_path_buf(), name: binding.original };
-                    imports.insert(binding.local, import);
+                    star_imports.extend(package.as_deref().map(Path::to_path_buf));
+                    continue;
                 }
+                let submodule = exact_module_file(&format!("{dotted}.{}", binding.original), self.project_root);
+                let import = match (&package, submodule) {
+                    (Some(file), submodule) => {
+                        ImportTarget::Name { file: file.to_path_buf(), name: binding.original, submodule }
+                    }
+                    (None, Some(file)) => ImportTarget::Module { file },
+                    (None, None) => continue,
+                };
+                imports.insert(binding.local, import);
             }
         }
         (imports, star_imports)
@@ -287,8 +318,8 @@ impl<'a, F: Fn(&str) -> Option<Vec<u8>>> Engine<'a, F> {
     /// file imports it in turn, otherwise report it.
     fn follow_reexport_or_report(&mut self, loaded: &LoadedFile, name: &str, depth: usize) {
         match loaded.imports.get(name) {
-            Some(import) => self.walk_symbol(&import.file, &import.name, depth),
-            None => self.findings.push(Finding::Unresolved {
+            Some(ImportTarget::Name { file, name, .. }) => self.walk_symbol(file, name, depth),
+            Some(ImportTarget::Module { .. }) | None => self.findings.push(Finding::Unresolved {
                 file: loaded.relative_path.to_string(),
                 name: name.to_string(),
             }),
@@ -307,12 +338,83 @@ impl<'a, F: Fn(&str) -> Option<Vec<u8>>> Engine<'a, F> {
             if loaded.defines(&referenced) {
                 references.push(Reference { file: own_file.to_path_buf(), name: referenced });
             } else if let Some(import) = loaded.imports.get(&referenced) {
-                references.push(Reference { file: import.file.to_path_buf(), name: import.name.to_string() });
+                references.extend(self.references_through(import, &referenced, node, &loaded.source));
             } else if let Some(star_file) = self.star_source_of(loaded, &referenced) {
                 references.push(Reference { file: star_file, name: referenced });
             }
         }
         references
+    }
+
+    /// What `code` references through an import it knows as `local`: the
+    /// definition imported, or, for a module, what the code uses of it.
+    fn references_through(&mut self, import: &ImportTarget, local: &str, code: Node, source: &[u8]) -> Vec<Reference> {
+        match self.binding_of(import) {
+            Binding::Definition(reference) => vec![reference],
+            Binding::Module(module) => attribute_paths(code, source, local)
+                .iter()
+                .flat_map(|path| self.references_in_module(&module, path))
+                .collect(),
+        }
+    }
+
+    /// What `module.a.b` references, given the path `["a", "b"]`: the definition
+    /// `a`, or `b` of the submodule `a`. A module at the end of its path is used
+    /// by itself, and stands for everything public in it.
+    fn references_in_module(&mut self, module: &Path, path: &[String]) -> Vec<Reference> {
+        let Some((name, rest)) = path.split_first() else {
+            return self.public_references(module);
+        };
+        let defined = self.load(module).is_some_and(|loaded| loaded.defines(name));
+        if !defined && MODULE_ATTRIBUTES.contains(&name.as_str()) {
+            return Vec::new();
+        }
+        let member = ImportTarget::Name {
+            file: module.to_path_buf(),
+            name: name.to_string(),
+            submodule: submodule_file(module, name),
+        };
+        match self.binding_of(&member) {
+            Binding::Definition(reference) => vec![reference],
+            Binding::Module(submodule) => self.references_in_module(&submodule, rest),
+        }
+    }
+
+    fn public_references(&mut self, module: &Path) -> Vec<Reference> {
+        let names = self.load(module).map(|loaded| loaded.public_names()).unwrap_or_default();
+        names.into_iter().map(|name| Reference { file: module.to_path_buf(), name }).collect()
+    }
+
+    /// What an import binds: a module, or else the name it states.
+    fn binding_of(&mut self, import: &ImportTarget) -> Binding {
+        match import {
+            ImportTarget::Module { file } => Binding::Module(file.to_path_buf()),
+            ImportTarget::Name { file, name, .. } => match self.module_of(import, &mut BTreeSet::new()) {
+                Some(module) => Binding::Module(module),
+                None => Binding::Definition(Reference { file: file.to_path_buf(), name: name.to_string() }),
+            },
+        }
+    }
+
+    /// The module an import leads to, if it leads to one, in Python's order:
+    /// what the file it names defines, what that file imports in turn, and only
+    /// then a submodule of that name. `seen` holds the names already asked for:
+    /// `from . import sub` in a package's own `__init__.py` leads back to itself.
+    fn module_of(&mut self, import: &ImportTarget, seen: &mut BTreeSet<(PathBuf, String)>) -> Option<PathBuf> {
+        let (file, name, submodule) = match import {
+            ImportTarget::Name { file, name, submodule } => (file, name, submodule),
+            ImportTarget::Module { file } => return Some(file.to_path_buf()),
+        };
+        seen.insert((file.to_path_buf(), name.to_string()));
+        let loaded = self.load(file)?;
+        if loaded.defines(name) {
+            return None;
+        }
+        if let Some(next) = loaded.imports.get(name).filter(|next| !next.is_among(seen)) {
+            return self.module_of(next, seen);
+        }
+        let module = submodule.as_deref()?;
+        self.star_source_of(&loaded, name).is_none().then(|| module.to_path_buf())
     }
 
     /// The first `from … import *` module of `loaded` that defines `name`.
@@ -336,43 +438,34 @@ impl<'a, F: Fn(&str) -> Option<Vec<u8>>> Engine<'a, F> {
 
 // ── Module path → file path resolution ──────────────────────────
 
+/// The file of a module, or of the nearest package above it that has one.
+/// Modules are looked for under the project root, then under its `src`.
 fn resolve_module_to_file(dotted: &str, project_root: &Path) -> Option<PathBuf> {
     let parts: Vec<&str> = dotted.split('.').collect();
+    source_roots(project_root)
+        .iter()
+        .find_map(|root| (1..=parts.len()).rev().find_map(|split| module_file_at(root, &parts[..split])))
+}
 
-    // Try progressively shorter prefixes as file paths
-    for split in (1..=parts.len()).rev() {
-        let rel_path: PathBuf = parts[..split].iter().collect();
+/// The file of exactly this module, with nothing above it standing in.
+fn exact_module_file(dotted: &str, project_root: &Path) -> Option<PathBuf> {
+    let parts: Vec<&str> = dotted.split('.').collect();
+    source_roots(project_root).iter().find_map(|root| module_file_at(root, &parts))
+}
 
-        let candidate = project_root.join(&rel_path).with_extension("py");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
+/// The file of the submodule `name` of the package whose `__init__.py` this is.
+fn submodule_file(package: &Path, name: &str) -> Option<PathBuf> {
+    let directory = package.parent().filter(|_| package.ends_with("__init__.py"))?;
+    module_file_at(directory, &[name])
+}
 
-        let candidate = project_root.join(&rel_path).join("__init__.py");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
+fn source_roots(project_root: &Path) -> [PathBuf; 2] {
+    [project_root.to_path_buf(), project_root.join("src")]
+}
 
-    // Also try with src/ prefix (common layout)
-    for split in (1..=parts.len()).rev() {
-        let rel_path: PathBuf = parts[..split].iter().collect();
-
-        let candidate = project_root.join("src").join(&rel_path).with_extension("py");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-
-        let candidate = project_root
-            .join("src")
-            .join(&rel_path)
-            .join("__init__.py");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-
-    None
+fn module_file_at(root: &Path, parts: &[&str]) -> Option<PathBuf> {
+    let stem = root.join(parts.iter().collect::<PathBuf>());
+    [stem.with_extension("py"), stem.join("__init__.py")].into_iter().find(|candidate| candidate.is_file())
 }
 
 fn resolve_relative_module(file_path: &Path, module: &str, level: usize) -> String {

@@ -374,6 +374,15 @@ mod tests {
         assert_eq!(names, vec!["alpha", "f", "zeta"]);
     }
 
+    #[test]
+    fn attribute_paths_tell_what_is_taken_from_a_name_and_that_it_stands_alone() {
+        let source = b"def f(x: mod.Kind, y=other.mod):\n    from pkg import mod\n    g(mod, mod=1)\n    return mod.a.b(mod.c().d)\n";
+        let tree = ts::parse_python(source).unwrap();
+        let paths = references::attribute_paths(tree.root_node(), source, "mod");
+        let expected: Vec<Vec<&str>> = vec![vec![], vec!["Kind"], vec!["a", "b"], vec!["c"]];
+        assert_eq!(paths.into_iter().collect::<Vec<_>>(), expected);
+    }
+
     // ── Order ───────────────────────────────────────────────────
 
     fn sym(file: &str, name: &str) -> ResolvedSymbol {
@@ -674,6 +683,180 @@ mod tests {
             closure.findings,
             vec![Finding::Unresolved { file: "pkg/b.py".to_string(), name: "missing".to_string() }]
         );
+    }
+
+    // ── Engine: modules imported from a package ─────────────────
+
+    const PARTS: &str = "from pkg.deep import base\n\ndef used():\n    return base()\n\ndef not_used():\n    return 2\n";
+    const DEEP: &str = "def base():\n    return 1\n";
+
+    /// A package holding `parts.py` and `deep.py`, an `__init__.py` and a reader `a.py`.
+    fn package_fixture(name: &str, init: &str, reader: &str) -> PathBuf {
+        fixture(
+            name,
+            &[("pkg/__init__.py", init), ("pkg/parts.py", PARTS), ("pkg/deep.py", DEEP), ("pkg/a.py", reader)],
+        )
+    }
+
+    fn unresolved(file: &str, name: &str) -> Vec<Finding> {
+        vec![Finding::Unresolved { file: file.to_string(), name: name.to_string() }]
+    }
+
+    #[test]
+    fn a_module_is_followed_through_the_names_taken_from_it() {
+        for (name, import, module) in [
+            ("module_absolute", "from pkg import parts", "parts"),
+            ("module_relative", "from . import parts", "parts"),
+            ("module_alias", "from pkg import parts as p", "p"),
+            ("module_beside_another", "from . import deep, parts", "parts"),
+        ] {
+            let root = package_fixture(name, "", &format!("{import}\n\ndef f():\n    return {module}.used()\n"));
+            let function = function_closure(&root, "pkg/a.py", "f", ResolveMode::Full);
+            assert!(function.is_clean(), "{import}: {:?}", function.findings);
+            assert_eq!(keys(&function.symbols), vec!["pkg/deep.py::base", "pkg/parts.py::used", "pkg/a.py::f"], "{import}");
+            let file = file_closure(&root, "pkg/a.py", ResolveMode::Full);
+            assert!(file.is_clean(), "{import}: {:?}", file.findings);
+            assert_eq!(keys(&file.symbols), vec!["pkg/deep.py::base", "pkg/parts.py::used"], "{import}");
+        }
+    }
+
+    #[test]
+    fn a_name_taken_from_a_module_in_an_annotation_is_followed() {
+        let reader = "from . import parts\n\nclass Row:\n    one: parts.used | None = None\n    many: dict[str, parts.used]\n";
+        let root = package_fixture("module_annotation", "", reader);
+        let closure = function_closure(&root, "pkg/a.py", "Row", ResolveMode::Full);
+        assert_eq!(keys(&closure.symbols), vec!["pkg/deep.py::base", "pkg/parts.py::used", "pkg/a.py::Row"]);
+    }
+
+    #[test]
+    fn a_name_the_package_defines_wins_over_a_submodule() {
+        let reader = "from pkg import parts\n\ndef f():\n    return parts.used()\n";
+        let root = package_fixture("package_name_wins", "def parts():\n    return 3\n", reader);
+        let closure = function_closure(&root, "pkg/a.py", "f", ResolveMode::Full);
+        assert!(closure.is_clean(), "{:?}", closure.findings);
+        assert_eq!(keys(&closure.symbols), vec!["pkg/__init__.py::parts", "pkg/a.py::f"]);
+    }
+
+    #[test]
+    fn a_name_the_package_imports_wins_over_a_submodule() {
+        let reader = "from pkg import parts\n\ndef f():\n    return parts()\n";
+        let root = package_fixture("package_import_wins", "from pkg.deep import base as parts\n", reader);
+        let closure = function_closure(&root, "pkg/a.py", "f", ResolveMode::Full);
+        assert!(closure.is_clean(), "{:?}", closure.findings);
+        let mut found = keys(&closure.symbols);
+        found.sort();
+        assert_eq!(found, vec!["pkg/a.py::f", "pkg/deep.py::base"]);
+    }
+
+    #[test]
+    fn a_module_the_package_passes_on_is_followed() {
+        for (name, init, reader) in [
+            ("passed_on", "from . import parts\n", "from pkg import parts\n\ndef f():\n    return parts.used()\n"),
+            ("passed_on_renamed", "from . import parts as shown\n", "from pkg import shown\n\ndef f():\n    return shown.used()\n"),
+        ] {
+            let root = package_fixture(name, init, reader);
+            let closure = function_closure(&root, "pkg/a.py", "f", ResolveMode::Full);
+            assert!(closure.is_clean(), "{name}: {:?}", closure.findings);
+            assert_eq!(keys(&closure.symbols), vec!["pkg/deep.py::base", "pkg/parts.py::used", "pkg/a.py::f"], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_module_of_a_nested_package_is_followed() {
+        for (name, inner_init, reader) in [
+            ("nested_import", Some(""), "from outer.inner import parts\n\ndef f():\n    return parts.used()\n"),
+            ("nested_chain", Some(""), "from outer import inner\n\ndef f():\n    return inner.parts.used()\n"),
+            ("nested_without_init", None, "from outer.inner import parts\n\ndef f():\n    return parts.used()\n"),
+        ] {
+            let mut files = vec![
+                ("outer/__init__.py", ""),
+                ("outer/inner/parts.py", "def used():\n    return 1\n\ndef not_used():\n    return 2\n"),
+                ("a.py", reader),
+            ];
+            files.extend(inner_init.map(|content| ("outer/inner/__init__.py", content)));
+            let root = fixture(name, &files);
+            let closure = function_closure(&root, "a.py", "f", ResolveMode::Full);
+            assert!(closure.is_clean(), "{name}: {:?}", closure.findings);
+            assert_eq!(keys(&closure.symbols), vec!["outer/inner/parts.py::used", "a.py::f"], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_module_of_a_directory_with_no_init_is_followed() {
+        let root = fixture(
+            "no_init_at_all",
+            &[
+                ("pkg/a.py", "from pkg import parts\n\ndef f():\n    return parts.used()\n"),
+                ("pkg/parts.py", "def used():\n    return 1\n"),
+            ],
+        );
+        let closure = function_closure(&root, "pkg/a.py", "f", ResolveMode::Full);
+        assert!(closure.is_clean(), "{:?}", closure.findings);
+        assert_eq!(keys(&closure.symbols), vec!["pkg/parts.py::used", "pkg/a.py::f"]);
+    }
+
+    #[test]
+    fn a_module_used_by_itself_brings_everything_public_in_it() {
+        let reader = "from pkg import parts\n\ndef f():\n    return run(parts)\n";
+        let root = package_fixture("module_as_value", "", reader);
+        let closure = function_closure(&root, "pkg/a.py", "f", ResolveMode::Full);
+        assert!(closure.is_clean(), "{:?}", closure.findings);
+        assert_eq!(
+            keys(&closure.symbols),
+            vec!["pkg/deep.py::base", "pkg/parts.py::not_used", "pkg/parts.py::used", "pkg/a.py::f"]
+        );
+    }
+
+    #[test]
+    fn importing_a_module_inside_a_function_is_not_using_it_by_itself() {
+        let reader = "def f():\n    from pkg import parts\n    return parts.used()\n";
+        let root = package_fixture("module_in_function", "", reader);
+        let closure = function_closure(&root, "pkg/a.py", "f", ResolveMode::Full);
+        assert_eq!(keys(&closure.symbols), vec!["pkg/deep.py::base", "pkg/parts.py::used", "pkg/a.py::f"]);
+    }
+
+    #[test]
+    fn a_name_the_module_does_not_define_is_a_finding() {
+        let reader = "from pkg import parts\n\ndef f():\n    return parts.missing()\n";
+        let root = package_fixture("module_lacks_name", "", reader);
+        let closure = function_closure(&root, "pkg/a.py", "f", ResolveMode::Full);
+        assert_eq!(closure.findings, unresolved("pkg/parts.py", "missing"));
+    }
+
+    #[test]
+    fn an_import_of_neither_a_name_nor_a_module_is_a_finding() {
+        let reader = "from pkg import missing\n\ndef f():\n    return missing.used()\n";
+        let root = package_fixture("no_such_module", "", reader);
+        for closure in [
+            function_closure(&root, "pkg/a.py", "f", ResolveMode::Full),
+            file_closure(&root, "pkg/a.py", ResolveMode::Full),
+        ] {
+            assert_eq!(closure.findings, unresolved("pkg/__init__.py", "missing"));
+        }
+    }
+
+    #[test]
+    fn what_python_gives_every_module_is_not_looked_for_in_it() {
+        let reader = "from pkg import parts\n\ndef f():\n    return parts.__name__\n";
+        let root = package_fixture("module_attribute", "", reader);
+        let closure = function_closure(&root, "pkg/a.py", "f", ResolveMode::Full);
+        assert!(closure.is_clean(), "{:?}", closure.findings);
+        assert_eq!(keys(&closure.symbols), vec!["pkg/a.py::f"]);
+    }
+
+    #[test]
+    fn a_digest_changes_with_a_definition_used_through_a_module() {
+        let reader = "from pkg import parts\n\ndef f():\n    return parts.used()\n";
+        let digest_with = |name: &str, deep: &str| {
+            let root = package_fixture(name, "", reader);
+            fs::write(root.join("pkg/deep.py"), deep).unwrap();
+            let closure = function_closure(&root, "pkg/a.py", "f", ResolveMode::Full);
+            assert!(closure.is_clean(), "{:?}", closure.findings);
+            digest::closure_digest(&render::render_symbols(&closure))
+        };
+        let before = digest_with("module_digest_one", DEEP);
+        assert_eq!(before, digest_with("module_digest_same", DEEP));
+        assert_ne!(before, digest_with("module_digest_two", "def base():\n    return 5\n"));
     }
 
     #[test]

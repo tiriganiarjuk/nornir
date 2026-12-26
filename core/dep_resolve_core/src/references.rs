@@ -14,7 +14,8 @@
 //!
 //! What a name is looked up on can itself be a module, so `Mentions` keeps the
 //! `a.b.c` chains of names beside the bare names, for a caller that follows
-//! `module.name`.
+//! `module.name`. `attribute_paths` answers the narrower question of what is
+//! taken from one name, and whether it is also used by itself.
 
 use std::collections::BTreeSet;
 
@@ -66,6 +67,39 @@ fn collect_into(node: Node, source: &[u8], names: &mut BTreeSet<String>) {
     for child in node.children(&mut cursor) {
         collect_into(child, source, names);
     }
+}
+
+/// What `code` takes from `name`, one path of attributes per kind of use:
+/// `["a", "b"]` for `name.a.b`, and the empty path where `name` is used by
+/// itself, as when it is passed on. The import that binds it is not a use.
+pub fn attribute_paths(code: Node, source: &[u8], name: &str) -> BTreeSet<Vec<String>> {
+    find_nodes_by_type(code, "identifier")
+        .into_iter()
+        .filter(|identifier| node_text(*identifier, source) == name)
+        .filter(|identifier| !is_excluded_position(*identifier) && !is_in_import(*identifier))
+        .map(|identifier| attribute_path_from(identifier, source))
+        .collect()
+}
+
+/// The attributes looked up on an identifier, one after another.
+fn attribute_path_from(identifier: Node, source: &[u8]) -> Vec<String> {
+    let mut path = Vec::new();
+    let mut object = identifier;
+    while let Some(attribute) = object.parent().filter(|parent| is_attribute_of(*parent, object)) {
+        path.extend(attribute.child_by_field_name("attribute").map(|name| node_text(name, source).to_string()));
+        object = attribute;
+    }
+    path
+}
+
+/// True when `node` is `object.something`.
+fn is_attribute_of(node: Node, object: Node) -> bool {
+    node.kind() == "attribute" && node.child_by_field_name("object").is_some_and(|field_node| field_node.id() == object.id())
+}
+
+fn is_in_import(identifier: Node) -> bool {
+    std::iter::successors(identifier.parent(), |node| node.parent())
+        .any(|node| matches!(node.kind(), "import_from_statement" | "import_statement"))
 }
 
 /// True when the identifier sits where it cannot name a module-level symbol.
