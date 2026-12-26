@@ -87,8 +87,21 @@ pub enum FormatError {
     #[error("{0}")]
     ValueNotJson(String),
 
+    /// A mapping gives one key twice. Only one of the two values can be kept, and
+    /// the document does not say which.
+    #[error("the key '{key}' is given twice: at {first}, and again at {again}")]
+    KeyRepeated { key: String, first: TextPlace, again: TextPlace },
+
     #[error("{message}")]
     Educational { message: String },
+}
+
+/// A place in a text, both counted from 1, the column in characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("line {line}, column {column}")]
+pub struct TextPlace {
+    pub line: usize,
+    pub column: usize,
 }
 
 /// Schema validation errors — invalid input or schema compilation failures.

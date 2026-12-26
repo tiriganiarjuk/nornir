@@ -17,6 +17,7 @@
 
 pub mod convert;
 pub mod parse;
+mod repeated_key;
 pub mod serialize;
 pub mod tomlx;
 mod write_verify;

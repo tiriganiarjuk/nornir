@@ -56,6 +56,12 @@ standard    = "'{path}' is not valid {format}: {reason}."
 route       = "The file is not in the format this tool reads. Report its path and this message to the user; the file is corrected before it is read again."
 adversarial = "stop"
 
+[file_key_repeated]
+class       = "parse_error"
+standard    = "'{path}' gives the key '{key}' twice: at {first}, and again at {again}."
+route       = "Only one of the two can hold, and which one is meant is the user's to say. Report the file's path and both places to the user and change neither; the file is corrected before it is read again."
+adversarial = "stop"
+
 [file_value_not_json]
 class       = "conversion_error"
 standard    = "'{path}' is valid {format} and holds a value JSON cannot carry: {reason}."

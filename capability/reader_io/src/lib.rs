@@ -28,7 +28,7 @@ use std::sync::Mutex;
 use jsonschema::Validator;
 use serde_json::Value;
 
-use error_core::{format_educational_message, FormatError, ValidationIssue};
+use error_core::{format_educational_message, FormatError, TextPlace, ValidationIssue};
 use format_core::convert::{
     json_to_json, markdown_to_json, toml_to_json, toon_to_json, xml_to_json, yaml_to_json,
 };
@@ -103,6 +103,8 @@ impl SourceFormat {
 pub enum ReaderError {
     ReadFailed { path: String, message: String },
     ParseFailed { format: &'static str, path: String, message: String },
+    /// The file gives one key twice, at the two places named.
+    KeyRepeated { path: String, key: String, first: TextPlace, again: TextPlace },
     /// The file is valid in its format and holds a value JSON cannot carry.
     ValueNotJson { format: &'static str, path: String, message: String },
     ConvertedJsonInvalid { format: &'static str, message: String },
@@ -124,6 +126,7 @@ impl ReaderError {
         match self {
             ReaderError::ReadFailed { path, message } => failure_mode_core::file_unreadable(path, message),
             ReaderError::ParseFailed { format, path, message } => failure_mode_core::file_not_in_format(path, format, message),
+            ReaderError::KeyRepeated { path, key, first, again } => failure_mode_core::file_key_repeated(path, key, first, again),
             ReaderError::ValueNotJson { format, path, message } => failure_mode_core::file_value_not_json(path, format, message),
             ReaderError::ConvertedJsonInvalid { format, message } => {
                 failure_mode_core::conversion_produced_invalid_json(format, message)
@@ -240,6 +243,9 @@ pub fn read_converted(format: SourceFormat, file_path: &str) -> Result<(String, 
     let json_str = format.to_json(&content).map_err(|format_err| match format_err {
         FormatError::ValueNotJson(message) => {
             ReaderError::ValueNotJson { format: format.label(), path: file_path.to_string(), message }
+        }
+        FormatError::KeyRepeated { key, first, again } => {
+            ReaderError::KeyRepeated { path: file_path.to_string(), key, first, again }
         }
         other => ReaderError::ParseFailed {
             format: format.label(),
@@ -583,6 +589,29 @@ mod tests {
             ReaderError::ParseFailed { format, .. } => assert_eq!(format, "TOML"),
             other => panic!("Expected ParseFailed, got: {:?}", other),
         }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_key_given_twice_is_refused_with_both_places_in_every_format_read() {
+        let dir = temp_dir("key_twice");
+        write_schema(&dir, "key_twice", "{}");
+        for (format, name, body, lines) in [
+            (SourceFormat::Yaml, "data.yaml", "a:\n  k: 1\n  k: 2\n", ("line 2", "line 3")),
+            (SourceFormat::Json, "data.json", "{\"a\": {\n\"k\": 1,\n\"k\": 2}}", ("line 2", "line 3")),
+            (SourceFormat::Markdown, "data.md", "---\na:\n  k: 1\n  k: 2\n---\nbody\n", ("line 3", "line 4")),
+        ] {
+            let file = write_data(&dir, name, body);
+            let error = read_validate_json(format, &file, "key_twice", dir_str(&dir)).unwrap_err();
+            let message = error.to_string();
+            assert_eq!(error.error_type(), "parse_error", "{message}");
+            assert!(message.contains(&format!("'{file}' gives the key 'a.k' twice: at {}, ", lines.0)), "{message}");
+            assert!(message.contains(&format!("again at {}, ", lines.1)), "{message}");
+        }
+        // TOML's own parser refuses the key.
+        let file = write_data(&dir, "data.toml", "k = 1\nk = 2\n");
+        let error = read_validate_json(SourceFormat::Toml, &file, "key_twice", dir_str(&dir)).unwrap_err();
+        assert!(matches!(error, ReaderError::ParseFailed { .. }), "{error:?}");
         fs::remove_dir_all(&dir).ok();
     }
 

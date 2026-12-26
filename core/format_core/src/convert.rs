@@ -8,14 +8,16 @@
 
 use error_core::FormatError;
 
-use crate::{parse, serialize};
+use crate::{parse, repeated_key, serialize};
 
 // =============================================================================
 // JSON source conversions
 // =============================================================================
 
-/// Convert JSON string to pretty-printed JSON (canonicalize).
+/// Convert JSON string to pretty-printed JSON (canonicalize): how a JSON file is read.
+/// A document that gives a key twice is refused.
 pub fn json_to_json(content: &str) -> Result<String, FormatError> {
+    repeated_key::refuse_in_json(content)?;
     let value = parse::json(content)?;
     serialize::to_json(&value)
 }
@@ -286,6 +288,12 @@ fn find_null_paths(value: &serde_json::Value, prefix: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_json_to_json_refuses_a_key_given_twice() {
+        let error = json_to_json("{\"a\": {\n  \"k\": 1,\n  \"k\": 2}}").unwrap_err();
+        assert_eq!(error.to_string(), "the key 'a.k' is given twice: at line 2, column 3, and again at line 3, column 3");
+    }
 
     #[test]
     fn test_json_to_yaml() {

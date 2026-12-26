@@ -5,14 +5,22 @@
 use error_core::FormatError;
 use serde_json::Value;
 
+use crate::repeated_key;
+
 /// Parse JSON string to Value.
 pub fn json(content: &str) -> Result<Value, FormatError> {
     serde_json::from_str(content).map_err(|e| FormatError::JsonParse(e.to_string()))
 }
 
-/// Parse YAML string to Value. A document holding `.inf` or `.nan` is refused: JSON has
-/// no form for either.
+/// Parse YAML string to Value. A document that gives a key twice is refused, and so is
+/// one holding `.inf` or `.nan`: JSON has no form for either.
 pub fn yaml(content: &str) -> Result<Value, FormatError> {
+    yaml_below(content, 0)
+}
+
+/// Parse the YAML that stands in a file below `lines_above` other lines.
+fn yaml_below(content: &str, lines_above: usize) -> Result<Value, FormatError> {
+    repeated_key::refuse_in_yaml(content, lines_above)?;
     let value = serde_yaml::from_str(content).map_err(|e| FormatError::YamlParse(e.to_string()))?;
     if may_hold_non_finite(content) {
         let typed: serde_yaml::Value =
@@ -53,6 +61,10 @@ pub fn toml(content: &str) -> Result<Value, FormatError> {
 }
 
 /// Parse TOON string to Value.
+///
+/// A key given twice in one object is not refused: the last value is kept and the first
+/// is lost without a word. The TOON decoder hands over a finished map and no sight of
+/// the keys, so `repeated_key` cannot walk a TOON document as it does YAML and JSON.
 pub fn toon(content: &str) -> Result<Value, FormatError> {
     toon_format::decode_default(content).map_err(|e| FormatError::ToonParse(e.to_string()))
 }
@@ -280,7 +292,8 @@ pub fn markdown(content: &str) -> Result<Value, FormatError> {
     let (frontmatter_text, body) = split_frontmatter(content)?;
     let frontmatter = match frontmatter_text {
         None => Value::Object(serde_json::Map::new()),
-        Some(text) => frontmatter_object(yaml(text)?),
+        // The opening fence is the one line above the frontmatter.
+        Some(text) => frontmatter_object(yaml_below(text, 1)?),
     };
     let mut envelope = serde_json::Map::new();
     envelope.insert("frontmatter".to_string(), frontmatter);
@@ -481,6 +494,20 @@ mod tests {
             let envelope = serde_json::json!({"frontmatter": {}, "body": body});
             let document = crate::serialize::to_markdown_document(&envelope).unwrap();
             assert_eq!(markdown(&document).unwrap(), envelope, "{document:?}");
+        }
+    }
+
+    #[test]
+    fn test_a_key_given_twice_is_refused_in_yaml_and_frontmatter() {
+        for (error, first_line, again_line) in [
+            (yaml("min_length: 20\nother: 1\nmin_length: 5\n").unwrap_err(), 1, 3),
+            (yaml("note: x.nan\nmin_length: 20\nmin_length: 5\n").unwrap_err(), 2, 3),
+            (markdown("---\r\nmin_length: 20\r\nmin_length: 5\r\n---\r\nbody\r\n").unwrap_err(), 2, 3),
+        ] {
+            let FormatError::KeyRepeated { key, first, again } = error else {
+                panic!("expected a repeated key, got {error:?}");
+            };
+            assert_eq!((key.as_str(), first.line, again.line), ("min_length", first_line, again_line));
         }
     }
 
