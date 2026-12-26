@@ -20,8 +20,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use tree_sitter::Node;
 
-use crate::references::collect_references;
-use crate::ts::{extract_import_bindings, extract_module_info, find_nodes_by_type, node_field, node_text, parse_python};
+use crate::references::{add_mentions, Mentions};
+use crate::ts::{extract_import_bindings, extract_module_info, node_field, node_text, parse_python};
 use crate::SymbolKind;
 
 /// How many modules a re-exported name is followed through before it is given up.
@@ -95,13 +95,6 @@ struct Definition {
     line: usize,
     decorated: bool,
     mentions: Mentions,
-}
-
-/// The names a piece of code mentions: bare names, and `a.b.c` chains of names.
-#[derive(Default)]
-struct Mentions {
-    names: BTreeSet<String>,
-    chains: BTreeSet<String>,
 }
 
 /// One file, as the examination needs it.
@@ -240,22 +233,6 @@ fn definition_of(statement: Node, source: &[u8]) -> Option<Definition> {
 fn assigned_name(statement: Node) -> Option<Node> {
     let assignment = statement.named_child(0).filter(|child| child.kind() == "assignment")?;
     node_field(assignment, "left").filter(|left| left.kind() == "identifier")
-}
-
-/// Add what a piece of code mentions: its names, and its chains of names.
-fn add_mentions(mentions: &mut Mentions, node: Node, source: &[u8]) {
-    mentions.names.extend(collect_references(node, source));
-    for attribute in find_nodes_by_type(node, "attribute") {
-        let chain = node_text(attribute, source);
-        if is_name_chain(chain) {
-            mentions.chains.insert(chain.to_string());
-        }
-    }
-}
-
-/// Whether text is `a.b.c`: names joined by dots, nothing else.
-fn is_name_chain(text: &str) -> bool {
-    text.split('.').all(|part| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_'))
 }
 
 // ── The project ─────────────────────────────────────────────────

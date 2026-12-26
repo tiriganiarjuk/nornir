@@ -11,12 +11,39 @@
 //! name are all returned. The caller matches the names against what the file
 //! defines and imports, so a local that shadows a module-level name pulls
 //! that symbol in. The collector over-includes; it never omits.
+//!
+//! What a name is looked up on can itself be a module, so `Mentions` keeps the
+//! `a.b.c` chains of names beside the bare names, for a caller that follows
+//! `module.name`.
 
 use std::collections::BTreeSet;
 
 use tree_sitter::Node;
 
-use crate::ts::node_text;
+use crate::ts::{find_nodes_by_type, node_text};
+
+/// The names a piece of code mentions: bare names, and `a.b.c` chains of names.
+#[derive(Default)]
+pub struct Mentions {
+    pub names: BTreeSet<String>,
+    pub chains: BTreeSet<String>,
+}
+
+/// Add what a piece of code mentions: its names, and its chains of names.
+pub fn add_mentions(mentions: &mut Mentions, node: Node, source: &[u8]) {
+    mentions.names.extend(collect_references(node, source));
+    for attribute in find_nodes_by_type(node, "attribute") {
+        let chain = node_text(attribute, source);
+        if is_name_chain(chain) {
+            mentions.chains.insert(chain.to_string());
+        }
+    }
+}
+
+/// Whether text is `a.b.c`: names joined by dots, nothing else.
+fn is_name_chain(text: &str) -> bool {
+    text.split('.').all(|part| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_'))
+}
 
 /// Collect every name mentioned inside `definition`, sorted and deduplicated.
 ///
