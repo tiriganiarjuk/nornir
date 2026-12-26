@@ -7,15 +7,21 @@
 //! imports do not fit, each gives its signature, and the largest signatures give
 //! way to names until the text fits.
 //!
-//! The size is always that of the finished text, headings and closing line included.
+//! The size is always that of the finished text, headings and closing lines included.
 
 use crate::present::{context_text, ImportForm, Layout, UseForm};
 use crate::tiers::Tiers;
 
 /// The fullest layout whose text is no longer than `limit`, which has to leave
-/// room for the preface and the closing line.
+/// room for the preface and the closing lines.
+///
+/// Everything with its body is tried before anything is left out: only a text
+/// that leaves something out has closing lines, so the whole can be the shorter.
 pub fn fit(tiers: &Tiers, limit: usize) -> Layout {
-    if fits(tiers, &uniform(tiers, ImportForm::Body, UseForm::Counted), limit) {
+    let everything = uniform(tiers, ImportForm::Body, UseForm::Body);
+    if fits(tiers, &everything, limit) {
+        everything
+    } else if fits(tiers, &uniform(tiers, ImportForm::Body, UseForm::Counted), limit) {
         fill_with_uses(tiers, limit)
     } else {
         shrink_imports(tiers, limit)
@@ -44,14 +50,9 @@ fn uniform(tiers: &Tiers, imports: ImportForm, uses: UseForm) -> Layout {
 /// Every import with its body, and the room left given to what they use: names,
 /// then a body in place of a name wherever one fits.
 ///
-/// All bodies and all names are each tried whole first: a text needs no closing
-/// line when nothing is left out, and no list of names when all have bodies, so
-/// it can fit where the same text with one definition fewer does not.
+/// All names are tried whole first: with every one listed, none is counted, so
+/// the text can fit where the same text with one name fewer does not.
 fn fill_with_uses(tiers: &Tiers, limit: usize) -> Layout {
-    let all_bodies = uniform(tiers, ImportForm::Body, UseForm::Body);
-    if fits(tiers, &all_bodies, limit) {
-        return all_bodies;
-    }
     let all_names = uniform(tiers, ImportForm::Body, UseForm::Name);
     let named = if fits(tiers, &all_names, limit) {
         all_names
@@ -126,7 +127,7 @@ mod tests {
     }
 
     fn tiers(direct: Vec<Import>, second: Vec<Definition>) -> Tiers {
-        Tiers { direct, second, further: 3, findings: Vec::new() }
+        Tiers { project_root: "/project".to_string(), direct, second, further: 3, findings: Vec::new() }
     }
 
     fn length(tiers: &Tiers, layout: &Layout) -> usize {
@@ -153,6 +154,17 @@ mod tests {
         let exact = length(&tiers, &whole);
         assert_eq!(fit(&tiers, exact), whole);
         assert_ne!(fit(&tiers, exact - 1), whole);
+    }
+
+    #[test]
+    fn everything_is_shown_where_only_the_closing_lines_would_not_fit() {
+        let mut tiers = tiers(vec![function("one", 10, 100)], vec![definition("tiny", "T = 1".to_string())]);
+        tiers.further = 0;
+        let everything = Layout { direct: vec![ImportForm::Body], second: vec![UseForm::Body], findings: 0 };
+        let one_counted = Layout { direct: vec![ImportForm::Body], second: vec![UseForm::Counted], findings: 0 };
+        let exact = length(&tiers, &everything);
+        assert!(length(&tiers, &one_counted) > exact, "the closing lines are longer than the definition");
+        assert_eq!(fit(&tiers, exact), everything);
     }
 
     #[test]

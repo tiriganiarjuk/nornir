@@ -34,6 +34,8 @@ pub struct Import {
 
 /// The tiers of one file, each in the resolver's order, dependencies first.
 pub struct Tiers {
+    /// Absolute path of the directory that every key's path is relative to.
+    pub project_root: String,
     pub direct: Vec<Import>,
     pub second: Vec<Definition>,
     /// How many definitions are in neither tier.
@@ -65,6 +67,7 @@ where
 
     let everything = resolve_file(target, &read_file, &every_step())?;
     let mut tiers = Tiers {
+        project_root: target.project_root.to_string(),
         direct: Vec::new(),
         second: Vec::new(),
         further: 0,

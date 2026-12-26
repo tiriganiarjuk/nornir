@@ -2,8 +2,10 @@
 //!
 //! A definition is there with its body unless the text says otherwise where it
 //! stands: a signature in its heading, a name in the heading of its list, and
-//! what is only counted in the closing line. An import says in its own heading,
-//! or beside its name, when what it uses could not be resolved.
+//! what is only counted in the closing lines. An import says in its own heading,
+//! or beside its name, when what it uses could not be resolved. Where anything is
+//! left out or shortened, the text ends with the command that shows one
+//! definition and all it uses.
 
 use crate::tiers::{Definition, Import, Tiers};
 
@@ -50,6 +52,7 @@ pub fn context_text(tiers: &Tiers, layout: &Layout) -> String {
         section("\u{2550}\u{2550} names only, used by those imports \u{2550}\u{2550}", use_names(tiers, layout), "\n"),
         section("\u{2550}\u{2550} findings \u{2550}\u{2550}", finding_lines(&tiers.findings, layout.findings), "\n"),
         counted_line(tiers, layout),
+        more_line(tiers, layout),
     ];
     let present: Vec<String> = sections.into_iter().filter(|text| !text.is_empty()).collect();
     present.join("\n\n")
@@ -153,6 +156,28 @@ fn counted_line(tiers: &Tiers, layout: &Layout) -> String {
     format!("Definitions left out: {}.", counts.join(", "))
 }
 
+/// How the reader gets one definition whole, with what it uses. The path is
+/// absolute, so the command runs from any folder. Empty when everything is shown.
+fn more_line(tiers: &Tiers, layout: &Layout) -> String {
+    if shows_everything(tiers, layout) {
+        return String::new();
+    }
+    format!(
+        "For one definition PATH::NAME with everything it uses, run `dep_resolve_function \"{}/PATH\" NAME`.",
+        tiers.project_root
+    )
+}
+
+/// Whether every definition the file depends on is in the text with its body.
+fn shows_everything(tiers: &Tiers, layout: &Layout) -> bool {
+    let imports_shown = tiers.direct.iter().zip(&layout.direct).all(|(import, form)| match form {
+        ImportForm::Body => true,
+        ImportForm::Signature => signature_is_whole(import),
+        ImportForm::Name | ImportForm::Counted => false,
+    });
+    imports_shown && layout.second.iter().all(|form| *form == UseForm::Body) && tiers.further == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,8 +191,12 @@ mod tests {
     }
 
     fn tiers(direct: Vec<Import>, second: Vec<Definition>, further: usize) -> Tiers {
-        Tiers { direct, second, further, findings: Vec::new() }
+        Tiers { project_root: "/a project".to_string(), direct, second, further, findings: Vec::new() }
     }
+
+    /// The last line of a text that leaves something out or shortens it.
+    const MORE: &str = "For one definition PATH::NAME with everything it uses, run \
+                        `dep_resolve_function \"/a project/PATH\" NAME`.";
 
     #[test]
     fn a_body_stands_under_a_plain_heading() {
@@ -217,7 +246,7 @@ mod tests {
                 &Layout { direct: vec![form], second: Vec::new(), findings: 0 },
             );
             assert!(text.contains(expected), "{text}");
-            assert!(text.ends_with("4 further out or used by an import whose uses could not be resolved."), "{text}");
+            assert!(text.contains("4 further out or used by an import whose uses could not be resolved."), "{text}");
         }
     }
 
@@ -226,14 +255,34 @@ mod tests {
         let tiers = tiers(vec![import("one", "ONE = 1", "ONE = 1")], vec![used("two", "TWO = 2")], 7);
         let layout = Layout { direct: vec![ImportForm::Body], second: vec![UseForm::Counted], findings: 0 };
         let text = context_text(&tiers, &layout);
-        assert!(text.ends_with("Definitions left out: 1 more used by those imports, 7 further out."), "{text}");
+        assert!(text.contains("Definitions left out: 1 more used by those imports, 7 further out."), "{text}");
+    }
+
+    #[test]
+    fn whatever_is_left_out_or_shortened_the_text_ends_with_how_to_get_more() {
+        for (direct, second, further) in [
+            (ImportForm::Signature, UseForm::Body, 0),
+            (ImportForm::Name, UseForm::Body, 0),
+            (ImportForm::Counted, UseForm::Body, 0),
+            (ImportForm::Body, UseForm::Name, 0),
+            (ImportForm::Body, UseForm::Counted, 0),
+            (ImportForm::Body, UseForm::Body, 1),
+        ] {
+            let one = import("one", "def one():\n    return 1", "def one()");
+            let tiers = tiers(vec![one], vec![used("two", "TWO = 2")], further);
+            let text = context_text(&tiers, &Layout { direct: vec![direct], second: vec![second], findings: 0 });
+            assert!(text.ends_with(MORE), "{direct:?} {second:?} {further}: {text}");
+        }
     }
 
     #[test]
     fn nothing_left_out_is_nothing_said_about_it() {
-        let tiers = tiers(vec![import("one", "ONE = 1", "ONE = 1")], Vec::new(), 0);
-        let text = context_text(&tiers, &Layout { direct: vec![ImportForm::Body], second: Vec::new(), findings: 0 });
-        assert!(!text.contains("left out"), "{text}");
+        let tiers = tiers(vec![import("one", "ONE = 1", "ONE = 1")], vec![used("two", "TWO = 2")], 0);
+        for direct in [ImportForm::Body, ImportForm::Signature] {
+            let layout = Layout { direct: vec![direct], second: vec![UseForm::Body], findings: 0 };
+            let text = context_text(&tiers, &layout);
+            assert!(!text.contains("left out") && !text.contains("dep_resolve_function"), "{text}");
+        }
     }
 
     #[test]
