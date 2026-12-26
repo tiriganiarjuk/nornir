@@ -1,36 +1,44 @@
 //! PreToolUse hook: dependency context injection for Python file reads.
 //!
 //! When the main LLM reads a Python file, resolves the symbols the file
-//! imports — and what those use, transitively — and injects them as
-//! additionalContext BEFORE the Read tool executes. The LLM sees the
-//! dependencies first, then the file content from the normal Read result.
-//! Dependency findings (cycles, plain project imports, names a module does
-//! not define) are injected with the closure, so the reader learns what
-//! needs fixing; they never block the Read.
+//! imports, and what those use, and gives them as additionalContext with the
+//! Read. Dependency findings (cycles, plain project imports, names a module
+//! does not define) are given with them, so the reader learns what needs
+//! fixing; they never block the Read.
+//!
+//! The text always stays within `CONTEXT_LIMIT`. What is nearest the file comes
+//! first and fullest, and whatever is not shown whole is marked, named or counted:
+//!
+//!   tiers    — what the file depends on, by how near it is
+//!   fit      — which form each definition is shown in, within the limit
+//!   present  — the text itself
 //!
 //! Always allows — the Read proceeds normally.
 //!
 //! Control:
 //!   DEP_RESOLVE_DISABLE.lock — disable injection (lock file in control dir)
-//!   DEP_RESOLVE_MODE env — "signatures" (default), "hybrid", or "full"
-//!   DEP_RESOLVE_MAX_DEPTH env — max transitive depth (default 10)
 //!
 //! Usage (in ~/.claude/settings.json under PreToolUse):
 //!     hook_post_llm_read
 
+mod fit;
+mod present;
+mod tiers;
+
 use std::path::Path;
 use std::process::ExitCode;
 
-use dep_resolve_core::render::render_closure;
-use dep_resolve_core::resolve::{resolve_file, ResolveConfig, Target};
-use dep_resolve_core::ResolveMode;
+use dep_resolve_core::resolve::Target;
 use hook_decision_core::HookDecision;
 use hook_io::{HookInput, WhenUndecided};
 
-/// What the injected text is for, said once before it.
-const PREFACE: &str = "The following are the resolved dependencies of the file being read — the \
-symbols it imports and what those use. Read them to understand the interfaces before modifying \
-the code. A findings block, if present, names dependency problems in these files that need fixing.";
+/// The longest text the hook gives, as `fit::text_length` measures it.
+///
+/// Claude Code caps each hook's additionalContext at 10,000 characters
+/// (https://code.claude.com/docs/en/hooks). A longer one is saved to a file and
+/// the reader gets a preview of its first 2,000. Claude Code 2.1.358 passes
+/// 10,000 UTF-16 units and saves 10,001. This stays 500 below.
+const CONTEXT_LIMIT: usize = 9_500;
 
 fn main() -> ExitCode {
     hook_io::run_pre_hook(WhenUndecided::Allow, decide)
@@ -60,17 +68,13 @@ fn resolve_context(input: &HookInput) -> Option<String> {
         .to_string_lossy()
         .to_string();
     let source = std::fs::read(file_path).ok()?;
-    let config = build_config();
 
     let target = Target { file_path, source: &source, project_root: &project_root };
-    let closure = resolve_file(&target, |path| std::fs::read(path).ok(), &config).ok()?;
-
-    let rendered = render_closure(&closure);
-    if rendered.is_empty() {
-        None
-    } else {
-        Some(format!("{PREFACE}\n\n{rendered}"))
+    let tiers = tiers::gather_tiers(&target, |path| std::fs::read(path).ok()).ok()?;
+    if tiers.is_empty() {
+        return None;
     }
+    Some(present::context_text(&tiers, &fit::fit(&tiers, CONTEXT_LIMIT)))
 }
 
 fn detect_project_root(start: &Path) -> Option<std::path::PathBuf> {
@@ -89,20 +93,6 @@ fn detect_project_root(start: &Path) -> Option<std::path::PathBuf> {
 fn is_disabled() -> bool {
     let lock_path = write_engine::ai_home().join("control/DEP_RESOLVE_DISABLE.lock");
     lock_path.exists()
-}
-
-fn build_config() -> ResolveConfig {
-    let mode = std::env::var("DEP_RESOLVE_MODE")
-        .ok()
-        .and_then(|value| ResolveMode::parse(&value).ok())
-        .unwrap_or(ResolveMode::Signatures);
-
-    let max_depth = std::env::var("DEP_RESOLVE_MAX_DEPTH")
-        .ok()
-        .and_then(|val| val.parse().ok())
-        .unwrap_or(10);
-
-    ResolveConfig { mode, max_depth }
 }
 
 #[cfg(test)]
