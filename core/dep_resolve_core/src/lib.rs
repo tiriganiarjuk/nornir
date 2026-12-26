@@ -107,6 +107,9 @@ pub enum Finding {
     Unresolved { file: String, name: String },
     /// A dependency file could not be read or parsed.
     Unreadable { file: String },
+    /// The depth asked for leaves out `left_out` definitions that the ones in
+    /// the closure use, so the closure is not whole.
+    CutAtDepth { max_depth: usize, left_out: usize },
 }
 
 impl fmt::Display for Finding {
@@ -132,6 +135,11 @@ impl fmt::Display for Finding {
             Finding::Unreadable { file } => {
                 write!(f, "{file} could not be read or parsed")
             }
+            Finding::CutAtDepth { max_depth, left_out } => write!(
+                f,
+                "cut at depth {max_depth}: {left_out} used by the definitions here left out, and \
+                 whatever those use — with no depth limit everything is followed"
+            ),
         }
     }
 }
@@ -475,7 +483,7 @@ mod tests {
     }
 
     fn config(mode: ResolveMode) -> ResolveConfig {
-        ResolveConfig { mode, max_depth: 10 }
+        ResolveConfig { mode, max_depth: usize::MAX }
     }
 
     fn resolve_with<T>(root: &Path, file: &str, run: impl FnOnce(&Target) -> T) -> T {
@@ -583,6 +591,68 @@ mod tests {
         let keys = keys(&closure.symbols);
         assert!(keys.contains(&"app/lib.py::f".to_string()));
         assert!(!keys.contains(&"app/deep.py::base".to_string()));
+    }
+
+    /// The closure of `f` in `pkg/a.py`, cut at `max_depth`.
+    fn closure_cut_at(root: &Path, max_depth: usize) -> Closure {
+        let config = ResolveConfig { mode: ResolveMode::Full, max_depth };
+        resolve_with(root, "pkg/a.py", |target| resolve::resolve_function(target, "f", read, &config).unwrap())
+    }
+
+    #[test]
+    fn a_depth_that_leaves_something_out_is_a_finding() {
+        let root = app_fixture("cut_at_depth");
+        let shallow = ResolveConfig { mode: ResolveMode::Full, max_depth: 1 };
+        let closure = resolve_with(&root, "app/main.py", |target| {
+            resolve::resolve_function(target, "main", read, &shallow).unwrap()
+        });
+        // `helper` uses LIMIT, `f` uses `base`; `Row`, which `helper` uses too, is in the closure.
+        assert_eq!(closure.findings, vec![Finding::CutAtDepth { max_depth: 1, left_out: 2 }]);
+    }
+
+    #[test]
+    fn a_depth_that_leaves_nothing_out_gives_the_same_closure_as_none() {
+        // At depth 1 `alpha` uses `zeta`, which `f` uses as well: nothing is left out.
+        let root = fixture(
+            "depth_cuts_nothing",
+            &[
+                ("pkg/a.py", "from pkg.b import alpha\nfrom pkg.c import zeta\n\ndef f():\n    return alpha() + zeta()\n"),
+                ("pkg/b.py", "from pkg.c import zeta\n\ndef alpha():\n    return zeta()\n"),
+                ("pkg/c.py", "def zeta():\n    return 1\n"),
+            ],
+        );
+        let whole = function_closure(&root, "pkg/a.py", "f", ResolveMode::Full);
+        let limited = closure_cut_at(&root, 1);
+        assert!(limited.is_clean(), "{:?}", limited.findings);
+        assert_eq!(render::render_symbols(&limited), render::render_symbols(&whole));
+        assert_eq!(closure_cut_at(&root, 0).findings, vec![Finding::CutAtDepth { max_depth: 0, left_out: 2 }]);
+    }
+
+    #[test]
+    fn a_definition_in_the_closure_is_not_left_out_when_used_under_another_name() {
+        // `alpha` uses `shown`, the name the package gives `zeta`, which `f` uses directly.
+        let root = fixture(
+            "depth_and_reexport",
+            &[
+                ("pkg/__init__.py", "from pkg.c import zeta as shown\n"),
+                ("pkg/a.py", "from pkg.b import alpha\nfrom pkg.c import zeta\n\ndef f():\n    return alpha() + zeta()\n"),
+                ("pkg/b.py", "from pkg import shown\n\ndef alpha():\n    return shown()\n"),
+                ("pkg/c.py", "def zeta():\n    return 1\n"),
+            ],
+        );
+        assert!(closure_cut_at(&root, 1).is_clean());
+    }
+
+    #[test]
+    fn problems_beyond_the_depth_asked_for_are_not_findings_of_the_closure() {
+        let root = fixture(
+            "beyond_the_depth",
+            &[
+                ("pkg/a.py", "from pkg.b import g\n\ndef f():\n    return g()\n"),
+                ("pkg/b.py", "import pkg.a\n\ndef g():\n    return 1\n"),
+            ],
+        );
+        assert_eq!(closure_cut_at(&root, 0).findings, vec![Finding::CutAtDepth { max_depth: 0, left_out: 1 }]);
     }
 
     #[test]

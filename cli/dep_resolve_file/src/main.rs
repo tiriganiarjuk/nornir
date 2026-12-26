@@ -34,9 +34,10 @@ struct Args {
     #[arg(long)]
     project_root: Option<PathBuf>,
 
-    /// Reference hops followed from the file's imports (which are hop 1).
-    #[arg(long, default_value = "10")]
-    max_depth: usize,
+    /// Stop this many reference hops from the file, its imports being hop 1; everything is
+    /// followed if omitted. Leaving something out is a finding.
+    #[arg(long)]
+    max_depth: Option<usize>,
 
     /// Show the closure and the file content with banners, as a reader would see them.
     #[arg(long)]
@@ -93,7 +94,7 @@ fn run(args: &Args) -> Result<Outcome, (i32, String)> {
         source: &source,
         project_root: &project_root.to_string_lossy(),
     };
-    let config = ResolveConfig { mode, max_depth: args.max_depth };
+    let config = ResolveConfig { mode, max_depth: args.max_depth.unwrap_or(usize::MAX) };
     let closure = resolve_file(&target, |path| std::fs::read(path).ok(), &config)
         .map_err(|err| (exit_code_for(&err), err.to_string()))?;
 

@@ -31,8 +31,9 @@ use crate::{Closure, Finding, ResolveError, ResolveMode, ResolvedSymbol};
 pub struct ResolveConfig {
     /// What to render: signatures, hybrid or full bodies.
     pub mode: ResolveMode,
-    /// Reference hops followed from the entry. Symbols at this depth are
-    /// included; their references are not followed.
+    /// Reference hops followed from the entry; `usize::MAX` follows everything.
+    /// Symbols at this depth are included and their references are not followed:
+    /// where that leaves something out, the closure carries a finding.
     pub max_depth: usize,
 }
 
@@ -115,6 +116,8 @@ struct Engine<'a, F: Fn(&str) -> Option<Vec<u8>>> {
     visited: BTreeSet<(PathBuf, String)>,
     symbols: Vec<ResolvedSymbol>,
     edges: Vec<(String, String)>,
+    /// The symbols at the maximum depth, whose references are not followed.
+    at_limit: Vec<Reference>,
     findings: Vec<Finding>,
 }
 
@@ -180,6 +183,7 @@ impl<'a, F: Fn(&str) -> Option<Vec<u8>>> Engine<'a, F> {
             visited: BTreeSet::new(),
             symbols: Vec::new(),
             edges: Vec::new(),
+            at_limit: Vec::new(),
             findings: Vec::new(),
         }
     }
@@ -302,6 +306,7 @@ impl<'a, F: Fn(&str) -> Option<Vec<u8>>> Engine<'a, F> {
         let key = symbol.key();
         self.symbols.push(symbol);
         if depth >= self.config.max_depth {
+            self.at_limit.push(Reference { file: file.to_path_buf(), name: name.to_string() });
             return;
         }
         for reference in self.references_of(&loaded, name) {
@@ -426,7 +431,50 @@ impl<'a, F: Fn(&str) -> Option<Vec<u8>>> Engine<'a, F> {
             .map(|star_file| star_file.to_path_buf())
     }
 
-    fn finish(self, entry: String) -> Closure {
+    /// Account for the references not followed at the maximum depth. One whose
+    /// definition is in the closure all the same, reached another way, is an
+    /// edge like any other; the rest are left out, which is a finding.
+    fn settle_limit(&mut self) {
+        let found = self.findings.len();
+        let mut left_out: BTreeSet<Reference> = BTreeSet::new();
+        for symbol in std::mem::take(&mut self.at_limit) {
+            let Some(loaded) = self.load(&symbol.file) else {
+                continue;
+            };
+            let key = format!("{}::{}", loaded.relative_path, symbol.name);
+            for reference in self.references_of(&loaded, &symbol.name) {
+                let referenced_key = format!("{}::{}", self.relative(&reference.file), reference.name);
+                self.edges.push((key.to_string(), referenced_key));
+                if !self.is_walked(&reference.file, &reference.name, &mut BTreeSet::new()) {
+                    left_out.insert(reference);
+                }
+            }
+        }
+        // Looking up what is left out reads files that are not part of the closure.
+        self.findings.truncate(found);
+        if !left_out.is_empty() {
+            self.findings.push(Finding::CutAtDepth { max_depth: self.config.max_depth, left_out: left_out.len() });
+        }
+    }
+
+    /// Whether the definition a name leads to has been walked, under this name
+    /// or under one that a file importing it in turn gives it.
+    fn is_walked(&mut self, file: &Path, name: &str, seen: &mut BTreeSet<(PathBuf, String)>) -> bool {
+        let asked = (file.to_path_buf(), name.to_string());
+        if self.visited.contains(&asked) {
+            return true;
+        }
+        let Some(loaded) = self.load(file).filter(|loaded| seen.insert(asked) && !loaded.defines(name)) else {
+            return false;
+        };
+        match loaded.imports.get(name) {
+            Some(ImportTarget::Name { file, name, .. }) => self.is_walked(file, name, seen),
+            Some(ImportTarget::Module { .. }) | None => false,
+        }
+    }
+
+    fn finish(mut self, entry: String) -> Closure {
+        self.settle_limit();
         let (symbols, mut cycle_findings) = canonical_order(self.symbols, &self.edges);
         let mut findings = self.findings;
         findings.append(&mut cycle_findings);
