@@ -7,8 +7,10 @@
 //! - **What was expected** (the schema constraint)
 //! - **How to fix it** (actionable suggestion)
 
+use jsonschema::error::ValidationErrorKind;
 use jsonschema::ValidationError;
 use serde::Serialize;
+use serde_json::Value;
 use thiserror::Error;
 
 // =============================================================================
@@ -179,6 +181,9 @@ impl ValidationIssue {
 
 /// Categorize a schema validation error and provide educational context.
 fn categorize_error(error: &ValidationError) -> (String, String, String) {
+    if let ValidationErrorKind::Enum { options: Value::Array(options) } = &error.kind {
+        return categorize_invalid_enum(&error.instance, options);
+    }
     let msg = error.to_string();
 
     if msg.contains("is not of type") {
@@ -189,9 +194,6 @@ fn categorize_error(error: &ValidationError) -> (String, String, String) {
     }
     if msg.contains("Additional properties are not allowed") {
         return categorize_additional_property();
-    }
-    if msg.contains("is not one of") {
-        return categorize_invalid_enum(&msg);
     }
     if msg.contains("does not match") {
         return categorize_pattern_mismatch(&msg);
@@ -240,10 +242,28 @@ fn categorize_additional_property() -> (String, String, String) {
     )
 }
 
-fn categorize_invalid_enum(error_message: &str) -> (String, String, String) {
-    let expected = extract_enum_values(error_message);
-    let fix = format!("Use one of the allowed values: {}", expected);
-    ("invalid_enum".into(), expected, fix)
+/// The most allowed values a message lists in full; beyond it, only the closest are named.
+const VALUES_LISTED: usize = 12;
+/// How many of the closest allowed values a long list is cut to.
+const VALUES_SUGGESTED: usize = 3;
+
+fn categorize_invalid_enum(found: &Value, options: &[Value]) -> (String, String, String) {
+    if options.is_empty() {
+        return (
+            "invalid_enum".into(),
+            "No value is allowed here".into(),
+            "Remove the value; the schema allows none in this place".into(),
+        );
+    }
+    if options.len() <= VALUES_LISTED {
+        return ("invalid_enum".into(), join_values(options), "Use one of the expected values".into());
+    }
+    let expected = format!(
+        "one of {} allowed values; the closest are {}",
+        options.len(),
+        join_values(&closest_values(found, options))
+    );
+    ("invalid_enum".into(), expected, "Use an allowed value; the schema lists them all".into())
 }
 
 fn categorize_pattern_mismatch(error_message: &str) -> (String, String, String) {
@@ -343,13 +363,19 @@ fn extract_property_name(message: &str) -> String {
     "unknown".to_string()
 }
 
-fn extract_enum_values(message: &str) -> String {
-    if let Some(start) = message.find('[') {
-        if let Some(end) = message.find(']') {
-            return message[start..=end].to_string();
-        }
-    }
-    "allowed values".to_string()
+fn join_values(values: &[Value]) -> String {
+    values.iter().map(Value::to_string).collect::<Vec<_>>().join(", ")
+}
+
+/// The allowed values spelled most like the one found, closest first.
+fn closest_values(found: &Value, options: &[Value]) -> Vec<Value> {
+    let written = found.to_string();
+    let mut by_likeness: Vec<(f64, &Value)> = options
+        .iter()
+        .map(|option| (strsim::normalized_damerau_levenshtein(&written, &option.to_string()), option))
+        .collect();
+    by_likeness.sort_by(|(left, _), (right, _)| right.total_cmp(left));
+    by_likeness.into_iter().take(VALUES_SUGGESTED).map(|(_, option)| option.clone()).collect()
 }
 
 fn extract_range(message: &str) -> String {
@@ -527,6 +553,38 @@ mod tests {
             "Property 'unknown' must be present",
             "Property name extraction failed"
         );
+    }
+
+    fn enum_issue(options: &[String], found: &str) -> ValidationIssue {
+        let schema = serde_json::json!({ "enum": options });
+        let validator = jsonschema::Validator::new(&schema).unwrap();
+        let data = serde_json::json!(found);
+        let error = validator.iter_errors(&data).next().unwrap();
+        ValidationIssue::from_schema_error(&error)
+    }
+
+    #[test]
+    fn a_short_list_of_allowed_values_is_given_once_in_full() {
+        let issue = enum_issue(&["read".to_string(), "write [all]".to_string()], "raed");
+        assert_eq!(issue.rule, "invalid_enum");
+        assert_eq!(issue.expected, r#""read", "write [all]""#);
+        assert!(!issue.fix.contains("read"));
+    }
+
+    #[test]
+    fn a_long_list_of_allowed_values_is_cut_to_the_closest() {
+        let mut options: Vec<String> = (0..139).map(|number| format!("field/other_{number}")).collect();
+        options.push("field/role_identity".to_string());
+        let issue = enum_issue(&options, "field/role_identty");
+        assert!(issue.expected.starts_with(
+            r#"one of 140 allowed values; the closest are "field/role_identity", "#
+        ));
+        assert_eq!(issue.expected.matches("field/").count(), VALUES_SUGGESTED);
+    }
+
+    #[test]
+    fn an_empty_list_of_allowed_values_says_none_is_allowed() {
+        assert_eq!(enum_issue(&[], "field/any").expected, "No value is allowed here");
     }
 
     #[test]
