@@ -25,13 +25,15 @@ use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 
-use jsonschema::Validator;
+use jsonschema::error::ValidationErrorKind;
+use jsonschema::{ReferencingError, Retrieve, Uri, ValidationError, Validator};
 use serde_json::Value;
 
 use error_core::{format_educational_message, FormatError, TextPlace, ValidationIssue};
 use format_core::convert::{
     json_to_json, markdown_to_json, toml_to_json, toon_to_json, xml_to_json, yaml_to_json,
 };
+use format_core::parse::json;
 use format_core::serialize::to_json;
 use format_core::tomlx::{parse_tomlx, TomlxOutput};
 use failure_mode_core::Failure;
@@ -110,6 +112,8 @@ pub enum ReaderError {
     ConvertedJsonInvalid { format: &'static str, message: String },
     SchemaReadFailed { path: String, message: String },
     SchemaNotJson { path: String, message: String },
+    /// The schema, or a schema file it refers to, gives one key twice.
+    SchemaKeyRepeated { path: String, key: String, first: TextPlace, again: TextPlace },
     SchemaCompileFailed { path: String, message: String },
     /// The educational report from `error_core`: every issue, its path, and its fix.
     ValidationFailed(String),
@@ -133,6 +137,9 @@ impl ReaderError {
             }
             ReaderError::SchemaReadFailed { path, message } => failure_mode_core::schema_unreadable(path, message),
             ReaderError::SchemaNotJson { path, message } => failure_mode_core::schema_not_json(path, message),
+            ReaderError::SchemaKeyRepeated { path, key, first, again } => {
+                failure_mode_core::schema_key_repeated(path, key, first, again)
+            }
             ReaderError::SchemaCompileFailed { path, message } => failure_mode_core::schema_not_compilable(path, message),
             ReaderError::ValidationFailed(report) => failure_mode_core::data_not_matching_schema(report),
             ReaderError::CachePoisoned(message) => failure_mode_core::validator_cache_poisoned(message),
@@ -190,19 +197,62 @@ fn compile_and_cache_schema(
         message: io_err.to_string(),
     })?;
 
-    let parsed_schema: Value = serde_json::from_str(&schema_str).map_err(|json_err| ReaderError::SchemaNotJson {
-        path: schema_path.to_string(),
-        message: json_err.to_string(),
-    })?;
-    let schema_value = located_at_its_file(parsed_schema, schema_path);
+    let schema_value = located_at_its_file(parsed_schema(schema_path, &schema_str)?, schema_path);
 
-    let validator = Validator::new(&schema_value).map_err(|schema_err| ReaderError::SchemaCompileFailed {
-        path: schema_path.to_string(),
-        message: schema_err.to_string(),
-    })?;
+    let validator = jsonschema::options()
+        .with_retriever(SchemaFiles)
+        .build(&schema_value)
+        .map_err(|schema_err| schema_refusal(schema_path, schema_err))?;
 
     cache.insert(schema_path.to_string(), validator);
     Ok(())
+}
+
+/// Parse the text of a schema file. One that gives a key twice is refused: the rule
+/// given first would be lost, and the schema would pass data it was written to refuse.
+fn parsed_schema(schema_path: &str, schema_str: &str) -> Result<Value, ReaderError> {
+    let path = schema_path.to_string();
+    json(schema_str).map_err(|format_err| match format_err {
+        FormatError::KeyRepeated { key, first, again } => ReaderError::SchemaKeyRepeated { path, key, first, again },
+        FormatError::JsonParse(message) => ReaderError::SchemaNotJson { path, message },
+        other => ReaderError::SchemaNotJson { path, message: other.to_string() },
+    })
+}
+
+/// Read a schema file that another schema refers to. The compiler names the file when it
+/// cannot be read or is not JSON, so those two hand over the reason alone.
+fn referred_schema(path: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    parsed_schema(path, &fs::read_to_string(path)?).map_err(|refusal| match refusal {
+        ReaderError::SchemaNotJson { message, .. } => message.into(),
+        other => other.into(),
+    })
+}
+
+/// Reads the schema files a schema refers to with `$ref`, as strictly as the schema itself.
+struct SchemaFiles;
+
+impl Retrieve for SchemaFiles {
+    fn retrieve(&self, schema_uri: &Uri<String>) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        match schema_uri.scheme().as_str() {
+            "file" => referred_schema(schema_uri.path().as_str()),
+            "http" | "https" => {
+                Err("`resolve-http` feature or a custom resolver is required to resolve external schemas via HTTP".into())
+            }
+            scheme => Err(format!("Unknown scheme {scheme}").into()),
+        }
+    }
+}
+
+/// Why a schema does not compile. A key given twice in a schema file it refers to is
+/// reported as that file's own refusal, with its path and both places.
+fn schema_refusal(schema_path: &str, schema_err: ValidationError<'_>) -> ReaderError {
+    let message = schema_err.to_string();
+    if let ValidationErrorKind::Referencing(ReferencingError::Unretrievable { source, .. }) = schema_err.kind {
+        if let Ok(refusal) = source.downcast::<ReaderError>() {
+            return *refusal;
+        }
+    }
+    ReaderError::SchemaCompileFailed { path: schema_path.to_string(), message }
 }
 
 fn read_file(path: &str) -> Result<String, ReaderError> {
@@ -544,6 +594,29 @@ mod tests {
         let file = write_data(&dir, "data.json", r#"{"part": {"x": 3}}"#);
         let err = read_validate_json(SourceFormat::Json, &file, "sibling_missing", dir_str(&dir)).unwrap_err();
         assert_eq!(err.error_type(), "schema_error");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_schema_that_gives_a_key_twice_is_refused_and_named() {
+        let dir = temp_dir("schema_key_twice");
+        let doubled = "{\"type\": \"string\",\n \"minLength\": 20,\n \"minLength\": 5}";
+        let itself = write_schema(&dir, "doubled_itself", doubled);
+        let part = write_schema(&dir, "doubled_part", doubled);
+        // The part is reached through one more schema file between.
+        write_schema(&dir, "between", r#"{"properties": {"code": {"$ref": "doubled_part.schema.json"}}}"#);
+        write_schema(&dir, "doubled_beneath", r#"{"properties": {"inner": {"$ref": "between.schema.json"}}}"#);
+        for (schema, data, at_fault) in [
+            ("doubled_itself", r#""sixsix""#, &itself),
+            ("doubled_beneath", r#"{"inner": {"code": "sixsix"}}"#, &part),
+        ] {
+            let file = write_data(&dir, "data.json", data);
+            let error = read_validate_json(SourceFormat::Json, &file, schema, dir_str(&dir)).unwrap_err();
+            let message = error.to_string();
+            assert_eq!(error.error_type(), "schema_error", "{message}");
+            assert!(message.starts_with(&format!("Schema '{at_fault}' gives the key 'minLength' twice: at line 2, ")), "{message}");
+            assert!(message.contains("again at line 3, "), "{message}");
+        }
         fs::remove_dir_all(&dir).ok();
     }
 

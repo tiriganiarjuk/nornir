@@ -577,8 +577,8 @@ dependencies = [
 name = "convert_json_to_toml"
 version = "0.1.0"
 dependencies = [
+ "error_core",
  "format_core",
- "serde_json",
  "write_engine",
 ]
 
@@ -586,8 +586,8 @@ dependencies = [
 name = "convert_json_to_yaml"
 version = "0.1.0"
 dependencies = [
+ "error_core",
  "format_core",
- "serde_json",
  "write_engine",
 ]
 
@@ -954,7 +954,9 @@ name = "directory_write_io"
 version = "0.1.0"
 dependencies = [
  "directory_read_io",
+ "error_core",
  "failure_mode_core",
+ "format_core",
  "path_core",
  "schemas_embedded",
  "serde",
@@ -3901,6 +3903,7 @@ name = "schema_core"
 version = "0.1.0"
 dependencies = [
  "error_core",
+ "format_core",
  "jsonschema",
  "serde_json",
 ]
@@ -4511,6 +4514,7 @@ dependencies = [
 name = "text_writer_io"
 version = "0.1.0"
 dependencies = [
+ "error_core",
  "failure_mode_core",
  "format_core",
  "reader_io",
@@ -5778,6 +5782,7 @@ version = "0.1.0"
 dependencies = [
  "error_core",
  "failure_mode_core",
+ "format_core",
  "path_core",
  "schema_core",
  "schemas_embedded",

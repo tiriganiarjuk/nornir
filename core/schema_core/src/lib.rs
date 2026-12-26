@@ -10,8 +10,9 @@ use jsonschema::Validator;
 use serde_json::Value;
 
 use error_core::{
-    format_educational_message, SchemaError, ValidationIssue,
+    format_educational_message, FormatError, SchemaError, ValidationIssue,
 };
+use format_core::parse::json;
 
 /// Compiled validator from an embedded schema string.
 ///
@@ -55,6 +56,10 @@ impl EmbeddedValidator {
     }
 
     /// Validate JSON data and return a full result with educational errors.
+    ///
+    /// Of a key given twice the last value is the one validated and handed back, and
+    /// nothing says so: a caller that takes text from outside refuses it first, with
+    /// `format_core::repeated_key`, where it can name what it was handed.
     pub fn validate(&self, data_json: &str) -> Result<ValidateResult, SchemaError> {
         let data: Value = serde_json::from_str(data_json)
             .map_err(|e| SchemaError::InvalidInput(format!("Invalid JSON: {}", e)))?;
@@ -86,18 +91,24 @@ impl EmbeddedValidator {
         }
     }
 
-    /// Quick validity check — no error details.
+    /// Quick validity check — no error details. Text that gives a key twice is no valid
+    /// input, as it is none for the output gates that offer this check beside their write.
     pub fn is_valid(&self, data_json: &str) -> Result<bool, SchemaError> {
-        let data: Value = serde_json::from_str(data_json)
-            .map_err(|e| SchemaError::InvalidInput(format!("Invalid JSON: {}", e)))?;
+        let data = json(data_json).map_err(|format_err| match format_err {
+            FormatError::JsonParse(message) => SchemaError::InvalidInput(format!("Invalid JSON: {message}")),
+            other => SchemaError::InvalidInput(other.to_string()),
+        })?;
         Ok(self.get_validator()?.is_valid(&data))
     }
 }
 
-/// Compile an embedded schema, or say why it does not compile.
+/// Compile an embedded schema, or say why it does not compile. One that gives a key
+/// twice does not: the rule given first would be lost, and nothing would say so.
 fn compile(schema_name: &str, schema_json: &str) -> Result<Validator, String> {
-    let schema: Value = serde_json::from_str(schema_json)
-        .map_err(|e| format!("embedded schema '{schema_name}' is not valid JSON: {e}"))?;
+    let schema = json(schema_json).map_err(|format_err| match format_err {
+        FormatError::JsonParse(message) => format!("embedded schema '{schema_name}' is not valid JSON: {message}"),
+        other => format!("in embedded schema '{schema_name}', {other}"),
+    })?;
     Validator::new(&schema).map_err(|e| format!("embedded schema '{schema_name}' is not valid JSON Schema: {e}"))
 }
 
@@ -209,6 +220,25 @@ mod tests {
             Err(SchemaError::SchemaCompilation(msg)) => assert!(msg.contains("not valid JSON Schema")),
             other => panic!("Expected SchemaCompilation, got: {:?}", other),
         }
+    }
+
+    static KEY_TWICE: EmbeddedValidator =
+        EmbeddedValidator::new("{\"minLength\": 20,\n\"minLength\": 5}", "doubled-schema");
+
+    #[test]
+    fn test_embedded_schema_that_gives_a_key_twice_is_a_compilation_error() {
+        match KEY_TWICE.validate(r#""sixsix""#) {
+            Err(SchemaError::SchemaCompilation(msg)) => {
+                assert!(msg.contains("doubled-schema"), "{msg}");
+                assert!(msg.contains("'minLength' is given twice: at line 1, column 2, and again at line 2, column 1"), "{msg}");
+            }
+            other => panic!("Expected SchemaCompilation, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_text_that_gives_a_key_twice_is_not_valid() {
+        assert!(matches!(VALIDATOR.is_valid(r#"{"name": 1, "name": "x"}"#), Err(SchemaError::InvalidInput(_))));
     }
 
     #[test]

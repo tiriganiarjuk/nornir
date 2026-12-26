@@ -7,8 +7,9 @@ use serde_json::Value;
 
 use crate::repeated_key;
 
-/// Parse JSON string to Value.
+/// Parse JSON string to Value. A document that gives a key twice is refused.
 pub fn json(content: &str) -> Result<Value, FormatError> {
+    repeated_key::refuse_in_json(content)?;
     serde_json::from_str(content).map_err(|e| FormatError::JsonParse(e.to_string()))
 }
 

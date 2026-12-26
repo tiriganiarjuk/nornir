@@ -32,6 +32,12 @@ standard    = "The text handed over for '{path}' is not valid JSON: {reason}."
 route       = "Hand over the data as JSON text, serialized by a JSON library."
 adversarial = "stop"
 
+[text_key_repeated]
+class       = "parse_error"
+standard    = "The text handed over for '{path}' gives the key '{key}' twice: at {first}, and again at {again}."
+route       = "Nothing was written. Only one of the two can hold: hand over the data with the key once, holding the value that is meant. If where the data comes from does not settle which that is, ask the user; neither is dropped to get past this message."
+adversarial = "stop"
+
 [schema_unreadable]
 class       = "schema_error"
 standard    = "Cannot read schema '{path}': {reason}."
@@ -42,6 +48,12 @@ adversarial = "stop"
 class       = "schema_error"
 standard    = "Schema '{path}' is not valid JSON: {reason}."
 route       = "Report the schema's path and this message to the user; the schema is corrected before the call is made again."
+adversarial = "stop"
+
+[schema_key_repeated]
+class       = "schema_error"
+standard    = "Schema '{path}' gives the key '{key}' twice: at {first}, and again at {again}."
+route       = "Only one of the two can hold, and which one is meant is the user's to say. Report the schema's path and both places to the user and change neither; the schema is corrected before the call is made again."
 adversarial = "stop"
 
 [schema_not_compilable]
@@ -108,6 +120,12 @@ adversarial = "stop"
 class       = "parse_error"
 standard    = "The request to write directory '{directory}' is not valid JSON: {reason}."
 route       = "Hand over the request as JSON text, serialized by a JSON library."
+adversarial = "stop"
+
+[directory_request_key_repeated]
+class       = "parse_error"
+standard    = "The request to write directory '{directory}' gives the key '{key}' twice: at {first}, and again at {again}."
+route       = "Nothing was written. Only one of the two can hold: hand over the request with the key once, holding the value that is meant. If where the data comes from does not settle which that is, ask the user; neither is dropped to get past this message."
 adversarial = "stop"
 
 [directory_request_invalid]
@@ -216,6 +234,12 @@ adversarial = "stop"
 class       = "parse_error"
 standard    = "The record handed to {tool} is not valid JSON: {reason}."
 route       = "Pipe one JSON record on stdin. For data with quotes or apostrophes, use a quoted heredoc: {invocation} <<'RECORD', then the record, then RECORD."
+adversarial = "stop"
+
+[record_key_repeated]
+class       = "parse_error"
+standard    = "The record handed to {tool} gives the key '{key}' twice: at {first} of the record, and again at {again}."
+route       = "Nothing was written. Only one of the two can hold: hand over the record with the key once, holding the value that is meant. If what you are recording does not settle which that is, ask the user or the dispatcher that sent you; neither is dropped to get past this message."
 adversarial = "stop"
 
 [record_name_not_plain]

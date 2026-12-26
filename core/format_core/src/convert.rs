@@ -8,16 +8,14 @@
 
 use error_core::FormatError;
 
-use crate::{parse, repeated_key, serialize};
+use crate::{parse, serialize};
 
 // =============================================================================
 // JSON source conversions
 // =============================================================================
 
 /// Convert JSON string to pretty-printed JSON (canonicalize): how a JSON file is read.
-/// A document that gives a key twice is refused.
 pub fn json_to_json(content: &str) -> Result<String, FormatError> {
-    repeated_key::refuse_in_json(content)?;
     let value = parse::json(content)?;
     serialize::to_json(&value)
 }

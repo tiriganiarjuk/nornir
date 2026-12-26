@@ -8,6 +8,7 @@
 //! - [`parse`] - Format string → serde_json::Value
 //! - [`serialize`] - serde_json::Value → format string
 //! - [`convert`] - Full conversions with educational error diagnostics
+//! - [`repeated_key`] - Refusing a document that gives one key twice; `parse` does it for its callers
 //! - [`yaml_emit`] - The YAML document nornir writes: one fixed style every reader types alike
 //!
 //! # Legacy interface
@@ -17,7 +18,7 @@
 
 pub mod convert;
 pub mod parse;
-mod repeated_key;
+pub mod repeated_key;
 pub mod serialize;
 pub mod tomlx;
 mod write_verify;

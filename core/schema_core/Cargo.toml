@@ -10,3 +10,4 @@ crate-type = ["rlib"]
 serde_json = { workspace = true }
 jsonschema = { workspace = true }
 error_core = { path = "../error_core" }
+format_core = { path = "../format_core" }

@@ -24,7 +24,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use directory_read_io::{list_directory, EntryKind, ListOptions};
+use error_core::{FormatError, TextPlace};
 use failure_mode_core::Failure;
+use format_core::repeated_key::refuse_in_json;
 use path_core::validate_path_segment;
 use schemas_embedded::{DIRECTORY_WRITE_REPORT, DIRECTORY_WRITE_REQUEST};
 use text_writer_io::{validate_render, TextFormat};
@@ -60,6 +62,8 @@ pub struct DirectoryWriteReport {
 #[derive(Debug)]
 pub enum DirectoryWriteError {
     RequestNotJson { directory: String, message: String },
+    /// The request gives one key twice, at the two places named in it.
+    RequestKeyRepeated { directory: String, key: String, first: TextPlace, again: TextPlace },
     RequestInvalid { directory: String, message: String },
     /// Every path the request may not name, at once.
     PathsRefused { directory: String, problems: Vec<String> },
@@ -77,6 +81,9 @@ impl DirectoryWriteError {
         match self {
             DirectoryWriteError::RequestNotJson { directory, message } => {
                 failure_mode_core::directory_request_not_json(directory, message)
+            }
+            DirectoryWriteError::RequestKeyRepeated { directory, key, first, again } => {
+                failure_mode_core::directory_request_key_repeated(directory, key, first, again)
             }
             DirectoryWriteError::RequestInvalid { directory, message } => {
                 failure_mode_core::directory_request_invalid(directory, message)
@@ -151,7 +158,19 @@ pub fn write_directory_json(
     Ok(json)
 }
 
+/// Refuse a request that gives a key twice, in its own fields or in a file's data.
+fn refuse_repeated_key(directory_root: &str, request_json: &str) -> Result<(), DirectoryWriteError> {
+    let directory = directory_root.to_string();
+    refuse_in_json(request_json).map_err(|format_err| match format_err {
+        FormatError::KeyRepeated { key, first, again } => {
+            DirectoryWriteError::RequestKeyRepeated { directory, key, first, again }
+        }
+        other => DirectoryWriteError::RequestNotJson { directory, message: other.to_string() },
+    })
+}
+
 fn parsed_request(directory_root: &str, request_json: &str) -> Result<DirectoryWriteRequest, DirectoryWriteError> {
+    refuse_repeated_key(directory_root, request_json)?;
     let invalid =
         |message: String| DirectoryWriteError::RequestInvalid { directory: directory_root.to_string(), message };
     let result =
@@ -386,6 +405,18 @@ mod tests {
 
     fn schema_dir(dir: &Path) -> String {
         dir.join("schemas").to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn a_request_that_gives_a_key_twice_writes_nothing() {
+        let (generated, dir) = workspace("key_twice");
+        let doubled = page("a.md", "1").replace(r#""title": "T""#, r#""title": "T", "title": "U""#);
+        let request_json = request(&[page("first.md", "0"), doubled]);
+        let error = write_directory(generated.to_str().unwrap(), &request_json, &schema_dir(&dir)).unwrap_err();
+        assert_eq!(error.error_type(), "parse_error");
+        assert!(error.to_string().contains("gives the key 'files[1].data.frontmatter.title' twice: at line 1, "), "{error}");
+        assert!(!generated.exists());
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

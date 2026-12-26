@@ -1,4 +1,5 @@
 //! JSON-to-TOML converter. Reads JSON from stdin, strips nulls, writes TOML.
+//! JSON that gives a key twice is refused; its places count from where the JSON starts.
 //!
 //! Usage:
 //!     echo '{"key": "value"}' | json_to_toml output.toml
@@ -7,6 +8,8 @@
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process;
+
+use error_core::FormatError;
 
 // =============================================================================
 // Core logic
@@ -23,8 +26,10 @@ fn run(args: &[String]) -> Result<(), String> {
         return Err("stdin is empty — pipe JSON into this command".to_string());
     }
 
-    let value: serde_json::Value = serde_json::from_str(input)
-        .map_err(|e| format!("invalid JSON — {e}"))?;
+    let value = format_core::parse::json(input).map_err(|format_err| match format_err {
+        FormatError::JsonParse(message) => format!("invalid JSON — {message}"),
+        other => format!("{other} — nothing was written; pipe the JSON with the key once, holding the value that is meant"),
+    })?;
 
     let cleaned = format_core::convert::strip_nulls(value);
 

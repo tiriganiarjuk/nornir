@@ -7,9 +7,9 @@
 //! the file, atomically. Each `text_writers/write_json_validate_{format}` crate is
 //! a thin PyO3 wrapper over `validate_write` with its format fixed.
 //!
-//! Nothing is written without a schema: text that is not JSON, a schema that
-//! cannot be read or compiled, data that does not match it, and data the format
-//! cannot express each stop the write before the disk is touched.
+//! Nothing is written without a schema: text that is not JSON or gives a key twice,
+//! a schema that cannot be read or compiled, data that does not match it, and data
+//! the format cannot express each stop the write before the disk is touched.
 //!
 //! Flow: parse → load+compile schema (cached per process) → validate → convert
 //! → create the parent directory → write temp, fsync, rename; or a typed error.
@@ -19,7 +19,9 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use error_core::{FormatError, TextPlace};
 use format_core::convert::json_to_toml;
+use format_core::parse::json;
 use format_core::serialize::{to_markdown_document, to_toon, to_xml, to_yaml};
 use failure_mode_core::Failure;
 use reader_io::{validate_against, ReaderError, SchemaSource};
@@ -59,6 +61,8 @@ impl TextFormat {
 #[derive(Debug)]
 pub enum TextWriteError {
     NotJson { path: String, message: String },
+    /// The text handed over gives one key twice, at the two places named in it.
+    KeyRepeated { path: String, key: String, first: TextPlace, again: TextPlace },
     /// The schema could not be loaded, or the data does not match it. Carries the
     /// readers' error, so both directions report these failures alike.
     SchemaRefused { path: String, source: ReaderError },
@@ -75,6 +79,9 @@ impl TextWriteError {
     pub fn failure(&self) -> Failure {
         match self {
             TextWriteError::NotJson { path, message } => failure_mode_core::text_not_json(path, message),
+            TextWriteError::KeyRepeated { path, key, first, again } => {
+                failure_mode_core::text_key_repeated(path, key, first, again)
+            }
             TextWriteError::SchemaRefused { path, source } => {
                 let mut failure = source.failure();
                 failure.standard = format!("Refused to write '{path}': {}", failure.standard);
@@ -98,6 +105,16 @@ impl std::fmt::Display for TextWriteError {
 }
 
 impl std::error::Error for TextWriteError {}
+
+/// Parse the JSON text a caller handed over for `file_path`.
+fn parsed_data(json_data: &str, file_path: &str) -> Result<Value, TextWriteError> {
+    let path = file_path.to_string();
+    json(json_data).map_err(|format_err| match format_err {
+        FormatError::KeyRepeated { key, first, again } => TextWriteError::KeyRepeated { path, key, first, again },
+        FormatError::JsonParse(message) => TextWriteError::NotJson { path, message },
+        other => TextWriteError::NotJson { path, message: other.to_string() },
+    })
+}
 
 /// The text to write: the JSON exactly as given, or the data in the file's format.
 fn rendered(format: TextFormat, json_data: &str, data: &Value) -> Result<String, String> {
@@ -153,10 +170,7 @@ pub fn validate_render_with(
     file_path: &str,
     schema: &SchemaSource<'_>,
 ) -> Result<String, TextWriteError> {
-    let data: Value = serde_json::from_str(json_data).map_err(|json_err| TextWriteError::NotJson {
-        path: file_path.to_string(),
-        message: json_err.to_string(),
-    })?;
+    let data = parsed_data(json_data, file_path)?;
     validate_against(&data, json_data, schema)
         .map_err(|source| TextWriteError::SchemaRefused { path: file_path.to_string(), source })?;
     let text = rendered(format, json_data, &data)
@@ -315,6 +329,23 @@ mod tests {
         let error = validate_write_json("name = \"x\"", file.to_str().unwrap(), "not_json", dir_str(&dir)).unwrap_err();
         assert_eq!(error.error_type(), "parse_error");
         assert!(!file.exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn text_that_gives_a_key_twice_writes_nothing_in_any_format() {
+        let dir = temp_dir("key_twice");
+        write_schema(&dir, "key_twice", "{}");
+        let data = "{\"frontmatter\": {\n\"k\": 1,\n\"k\": 2}, \"body\": \"\"}";
+        for name in ["json", "toml", "yaml", "toon", "xml", "markdown"] {
+            let file = dir.join(format!("out.{name}"));
+            let format = TextFormat::from_name(name).unwrap();
+            let error = validate_write(format, data, file.to_str().unwrap(), "key_twice", dir_str(&dir)).unwrap_err();
+            let message = error.to_string();
+            assert_eq!(error.error_type(), "parse_error", "{name}: {message}");
+            assert!(message.contains("gives the key 'frontmatter.k' twice: at line 2, column 1, and again at line 3, column 1"), "{message}");
+            assert!(!file.exists(), "{name}");
+        }
         fs::remove_dir_all(&dir).ok();
     }
 

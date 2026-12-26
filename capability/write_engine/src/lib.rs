@@ -15,7 +15,9 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use error_core::{FormatError, TextPlace};
 use failure_mode_core::Failure;
+use format_core::repeated_key::refuse_in_json;
 use schema_core::EmbeddedValidator;
 use schemas_embedded::WRITE_RECEIPT;
 pub use stamp_core::Stamps;
@@ -94,6 +96,8 @@ pub struct WriterConfig {
 enum WriteError {
     StdinEmpty,
     InvalidJson(String),
+    /// The record gives one key twice, at the two places named in it.
+    KeyRepeated { key: String, first: TextPlace, again: TextPlace },
     SchemaValidation(String),
     PathTraversal(String),
     FileExists(String),
@@ -117,6 +121,7 @@ impl WriteError {
         match self {
             WriteError::StdinEmpty => failure_mode_core::record_absent(&invocation),
             WriteError::InvalidJson(detail) => failure_mode_core::record_not_json(tool, detail, &invocation),
+            WriteError::KeyRepeated { key, first, again } => failure_mode_core::record_key_repeated(tool, key, first, again),
             WriteError::SchemaValidation(report) => failure_mode_core::data_not_matching_schema(report),
             WriteError::PathTraversal(name) => failure_mode_core::record_name_not_plain(name),
             WriteError::FileExists(path) => failure_mode_core::output_exists(path),
@@ -593,8 +598,19 @@ fn run_tool(config: &WriterConfig) -> Result<Option<String>, WriteError> {
     Ok(Some(written))
 }
 
+/// Refuse a record that gives a key twice, as it was handed over: past this point only
+/// the value given last would be left of the two.
+fn refuse_repeated_key(input: &str) -> Result<(), WriteError> {
+    refuse_in_json(input).map_err(|format_err| match format_err {
+        FormatError::KeyRepeated { key, first, again } => WriteError::KeyRepeated { key, first, again },
+        other => WriteError::InvalidJson(other.to_string()),
+    })
+}
+
 /// Handle single-record writes. Returns the receipt.
 fn run_record(config: &WriterConfig, output_path: &Path, input: &str) -> Result<String, WriteError> {
+    refuse_repeated_key(input)?;
+
     // Stamp first: the stamps are part of the record the schema sees
     let stamped;
     let input = if config.stamps.is_none() {
@@ -736,6 +752,9 @@ fn write_json_array(output_path: &Path, validated: &[String]) -> Result<(), Writ
 /// Handle batch writes (multiple JSONL lines, all-or-nothing). Returns the receipt.
 fn run_batch(config: &WriterConfig, output_path: &Path, input: &str) -> Result<String, WriteError> {
     let lines = batch_lines(config, input)?;
+    for (offset, line) in lines.iter().enumerate() {
+        refuse_repeated_key(line).map_err(|e| WriteError::LineRefused { line: offset + 1, inner: Box::new(e) })?;
+    }
 
     let stamped_lines;
     let lines: Vec<&str> = if config.stamps.is_none() {
@@ -985,6 +1004,23 @@ mod tests {
         assert!(err.failure(&config).to_string().contains("exchange, ts, session"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_record_that_gives_a_key_twice_is_refused_and_nothing_is_written() {
+        let (dir, path) = temp_jsonl("key_twice");
+        let config = stamped_config(path.clone());
+        let doubled = r#"{"stt": "first", "stt": "second"}"#;
+
+        let alone = run_record(&config, &path, doubled).unwrap_err().failure(&config);
+        assert_eq!(alone.class, "parse_error");
+        assert!(alone.to_string().contains("gives the key 'stt' twice: at line 1, column 2 of the record, and again at line 1, column 18"), "{alone}");
+
+        let in_batch = run_batch(&config, &path, &format!("{{\"stt\": \"a\"}}\n{doubled}")).unwrap_err().failure(&config);
+        assert!(in_batch.to_string().starts_with("Line 2: "), "{in_batch}");
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
