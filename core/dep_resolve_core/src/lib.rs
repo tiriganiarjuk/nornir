@@ -81,8 +81,8 @@ pub struct ResolvedSymbol {
     /// The top-level name.
     pub name: String,
     pub kind: SymbolKind,
-    /// Reference hops from the entry: 0 is the target function itself,
-    /// 1 the names it references directly (or, for a file, its imports).
+    /// Reference hops from the entry, by the shortest way: 0 is the target function
+    /// itself, 1 the names it references directly (or, for a file, its imports).
     pub depth: usize,
     /// Rendered text (signature or stripped body, per mode and depth).
     pub rendered: String,
@@ -579,6 +579,48 @@ mod tests {
         assert!(by_name("f").rendered.contains("return base(n)"));
         assert!(!by_name("base").rendered.contains("return n"));
         assert_eq!(by_name("base").depth, 2);
+    }
+
+    /// `f` uses `alpha` and `zeta`; `alpha` leads to `zeta` by two steps more, and back to
+    /// `f`. `zeta` is defined in `pkg/z.py`, and `f` imports it from the package.
+    fn two_ways_fixture(name: &str) -> PathBuf {
+        fixture(
+            name,
+            &[
+                ("pkg/__init__.py", "from pkg.z import zeta\n"),
+                ("pkg/a.py", "from pkg.b import alpha\nfrom pkg import zeta\n\ndef f():\n    return alpha() + zeta()\n"),
+                ("pkg/b.py", "from pkg.m import middle\n\ndef alpha():\n    return middle()\n"),
+                ("pkg/m.py", "from pkg.a import f\nfrom pkg.z import zeta\n\ndef middle():\n    return zeta() or f()\n"),
+                ("pkg/z.py", "from pkg.leaf import leaf\n\ndef zeta():\n    return leaf()\n"),
+                ("pkg/leaf.py", "def leaf():\n    return 1\n"),
+            ],
+        )
+    }
+
+    #[test]
+    fn depth_is_the_shortest_way_from_the_entry() {
+        let root = two_ways_fixture("shortest_way");
+        let closure = function_closure(&root, "pkg/a.py", "f", ResolveMode::Hybrid);
+        let mut depths: Vec<(&str, usize)> = closure.symbols.iter().map(|s| (s.name.as_str(), s.depth)).collect();
+        depths.sort();
+        assert_eq!(depths, vec![("alpha", 1), ("f", 0), ("leaf", 2), ("middle", 2), ("zeta", 1)]);
+        let zeta = closure.symbols.iter().find(|s| s.name == "zeta").unwrap();
+        assert!(zeta.rendered.contains("return leaf()"), "{}", zeta.rendered);
+    }
+
+    #[test]
+    fn a_depth_limit_keeps_everything_within_it() {
+        let root = two_ways_fixture("within_the_limit");
+        let names = |max_depth| {
+            let mut names: Vec<String> = closure_cut_at(&root, max_depth).symbols.into_iter().map(|s| s.name).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(1), vec!["alpha", "f", "zeta"]);
+        // `leaf` is two steps away through `zeta`, and four through `alpha`.
+        for max_depth in [2, 3] {
+            assert_eq!(names(max_depth), vec!["alpha", "f", "leaf", "middle", "zeta"], "{max_depth}");
+        }
     }
 
     #[test]

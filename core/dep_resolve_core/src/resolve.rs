@@ -141,7 +141,7 @@ where
             name: name.to_string(),
         });
     }
-    engine.walk_symbol(&target_path, name, 0);
+    engine.walk(vec![Reference { file: target_path, name: name.to_string() }], 0);
     Ok(engine.finish(format!("{}::{name}", loaded.relative_path)))
 }
 
@@ -167,9 +167,7 @@ where
         entries.extend(engine.public_references(star_file));
     }
     entries.sort();
-    for entry in entries {
-        engine.walk_symbol(&entry.file, &entry.name, 1);
-    }
+    engine.walk(entries, 1);
     Ok(engine.finish(loaded.relative_path.to_string()))
 }
 
@@ -275,17 +273,31 @@ impl<'a, F: Fn(&str) -> Option<Vec<u8>>> Engine<'a, F> {
         }
     }
 
-    /// Record `name` from `file` at `depth`, then follow its references.
-    fn walk_symbol(&mut self, file: &Path, name: &str, depth: usize) {
+    /// Walk from `entries`, which are at `depth`, nearest first: a definition is met by
+    /// its shortest way from the entry, so the depth it is recorded at is its distance.
+    fn walk(&mut self, entries: Vec<Reference>, depth: usize) {
+        let (mut nearest, mut depth) = (entries, depth);
+        while !nearest.is_empty() {
+            let mut one_further = Vec::new();
+            for reference in &nearest {
+                one_further.extend(self.visit(&reference.file, &reference.name, depth));
+            }
+            nearest = one_further;
+            depth += 1;
+        }
+    }
+
+    /// Record `name` from `file` at `depth`, and return what it references, which is
+    /// one step further. Nothing is returned for a definition recorded before.
+    fn visit(&mut self, file: &Path, name: &str, depth: usize) -> Vec<Reference> {
         if !self.visited.insert((file.to_path_buf(), name.to_string())) {
-            return;
+            return Vec::new();
         }
         let Some(loaded) = self.load(file) else {
-            return;
+            return Vec::new();
         };
         if !loaded.defines(name) {
-            self.follow_reexport_or_report(&loaded, name, depth);
-            return;
+            return self.follow_reexport_or_report(&loaded, name, depth);
         }
         let mode = self.config.mode.at_depth(depth);
         let mut definitions = extract_symbols(&loaded.source, &loaded.tree, &[name.to_string()], mode);
@@ -294,7 +306,7 @@ impl<'a, F: Fn(&str) -> Option<Vec<u8>>> Engine<'a, F> {
                 file: loaded.relative_path.to_string(),
                 name: name.to_string(),
             });
-            return;
+            return Vec::new();
         };
         let symbol = ResolvedSymbol {
             file: loaded.relative_path.to_string(),
@@ -307,27 +319,29 @@ impl<'a, F: Fn(&str) -> Option<Vec<u8>>> Engine<'a, F> {
         self.symbols.push(symbol);
         if depth >= self.config.max_depth {
             self.at_limit.push(Reference { file: file.to_path_buf(), name: name.to_string() });
-            return;
+            return Vec::new();
         }
-        for reference in self.references_of(&loaded, name) {
-            if reference.file == file && reference.name == name {
-                continue;
-            }
-            self.walk_symbol(&reference.file, &reference.name, depth + 1);
+        let mut references = self.references_of(&loaded, name);
+        references.retain(|reference| reference.file != file || reference.name != name);
+        for reference in &references {
             let referenced_key = format!("{}::{}", self.relative(&reference.file), reference.name);
             self.edges.push((key.to_string(), referenced_key));
         }
+        references
     }
 
-    /// A name imported from a file that does not define it: follow it if the
-    /// file imports it in turn, otherwise report it.
-    fn follow_reexport_or_report(&mut self, loaded: &LoadedFile, name: &str, depth: usize) {
+    /// A name imported from a file that does not define it: visit it where the file
+    /// imports it from, at the same depth, otherwise report it.
+    fn follow_reexport_or_report(&mut self, loaded: &LoadedFile, name: &str, depth: usize) -> Vec<Reference> {
         match loaded.imports.get(name) {
-            Some(ImportTarget::Name { file, name, .. }) => self.walk_symbol(file, name, depth),
-            Some(ImportTarget::Module { .. }) | None => self.findings.push(Finding::Unresolved {
-                file: loaded.relative_path.to_string(),
-                name: name.to_string(),
-            }),
+            Some(ImportTarget::Name { file, name, .. }) => self.visit(file, name, depth),
+            Some(ImportTarget::Module { .. }) | None => {
+                self.findings.push(Finding::Unresolved {
+                    file: loaded.relative_path.to_string(),
+                    name: name.to_string(),
+                });
+                Vec::new()
+            }
         }
     }
 
