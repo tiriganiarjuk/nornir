@@ -107,6 +107,8 @@ pub enum ReaderError {
     ParseFailed { format: &'static str, path: String, message: String },
     /// The file gives one key twice, at the two places named.
     KeyRepeated { path: String, key: String, first: TextPlace, again: TextPlace },
+    /// The file's YAML holds a merge key, which the reader does not apply.
+    MergeKey { path: String, at: TextPlace },
     /// The file is valid in its format and holds a value JSON cannot carry.
     ValueNotJson { format: &'static str, path: String, message: String },
     ConvertedJsonInvalid { format: &'static str, message: String },
@@ -131,6 +133,7 @@ impl ReaderError {
             ReaderError::ReadFailed { path, message } => failure_mode_core::file_unreadable(path, message),
             ReaderError::ParseFailed { format, path, message } => failure_mode_core::file_not_in_format(path, format, message),
             ReaderError::KeyRepeated { path, key, first, again } => failure_mode_core::file_key_repeated(path, key, first, again),
+            ReaderError::MergeKey { path, at } => failure_mode_core::file_merge_key(path, at),
             ReaderError::ValueNotJson { format, path, message } => failure_mode_core::file_value_not_json(path, format, message),
             ReaderError::ConvertedJsonInvalid { format, message } => {
                 failure_mode_core::conversion_produced_invalid_json(format, message)
@@ -297,6 +300,7 @@ pub fn read_converted(format: SourceFormat, file_path: &str) -> Result<(String, 
         FormatError::KeyRepeated { key, first, again } => {
             ReaderError::KeyRepeated { path: file_path.to_string(), key, first, again }
         }
+        FormatError::MergeKey { at } => ReaderError::MergeKey { path: file_path.to_string(), at },
         other => ReaderError::ParseFailed {
             format: format.label(),
             path: file_path.to_string(),
@@ -685,6 +689,23 @@ mod tests {
         let file = write_data(&dir, "data.toml", "k = 1\nk = 2\n");
         let error = read_validate_json(SourceFormat::Toml, &file, "key_twice", dir_str(&dir)).unwrap_err();
         assert!(matches!(error, ReaderError::ParseFailed { .. }), "{error:?}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_merge_key_is_refused_with_its_place_in_the_file() {
+        let dir = temp_dir("merge_key");
+        write_schema(&dir, "merge_key", "{}");
+        for (format, name, body, place) in [
+            (SourceFormat::Yaml, "data.yaml", "base: &b {k: 1}\nother:\n  <<: *b\n", "line 3, column 3"),
+            (SourceFormat::Markdown, "data.md", "---\nbase: &b {k: 1}\nother:\n  <<: *b\n---\n", "line 4, column 3"),
+        ] {
+            let file = write_data(&dir, name, body);
+            let error = read_validate_json(format, &file, "merge_key", dir_str(&dir)).unwrap_err();
+            let message = error.to_string();
+            assert_eq!(error.error_type(), "parse_error", "{message}");
+            assert!(message.starts_with(&format!("'{file}' holds a YAML merge key, '<<', at {place}. ")), "{message}");
+        }
         fs::remove_dir_all(&dir).ok();
     }
 

@@ -17,6 +17,7 @@
 //! with existing gate checkers. New code should use `convert::` functions.
 
 pub mod convert;
+mod merge_key;
 pub mod parse;
 pub mod repeated_key;
 pub mod serialize;

@@ -92,6 +92,11 @@ pub enum FormatError {
     #[error("the key '{key}' is given twice: at {first}, and again at {again}")]
     KeyRepeated { key: String, first: TextPlace, again: TextPlace },
 
+    /// A YAML document asks for the keys of another mapping to be copied in, which the
+    /// YAML parser does not do.
+    #[error("the merge key '<<' at {at} is not applied by this reader: write out the keys and values it stands for in its place")]
+    MergeKey { at: TextPlace },
+
     #[error("{message}")]
     Educational { message: String },
 }

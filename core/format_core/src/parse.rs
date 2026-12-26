@@ -5,7 +5,7 @@
 use error_core::FormatError;
 use serde_json::Value;
 
-use crate::repeated_key;
+use crate::{merge_key, repeated_key};
 
 /// Parse JSON string to Value. A document that gives a key twice is refused.
 pub fn json(content: &str) -> Result<Value, FormatError> {
@@ -14,13 +14,15 @@ pub fn json(content: &str) -> Result<Value, FormatError> {
 }
 
 /// Parse YAML string to Value. A document that gives a key twice is refused, and so is
-/// one holding `.inf` or `.nan`: JSON has no form for either.
+/// one that holds a merge key (`<<`), which the parser does not apply, or `.inf` or
+/// `.nan`, for which JSON has no form.
 pub fn yaml(content: &str) -> Result<Value, FormatError> {
     yaml_below(content, 0)
 }
 
 /// Parse the YAML that stands in a file below `lines_above` other lines.
 fn yaml_below(content: &str, lines_above: usize) -> Result<Value, FormatError> {
+    merge_key::refuse_in_yaml(content, lines_above)?;
     repeated_key::refuse_in_yaml(content, lines_above)?;
     let value = serde_yaml::from_str(content).map_err(|e| FormatError::YamlParse(e.to_string()))?;
     if may_hold_non_finite(content) {

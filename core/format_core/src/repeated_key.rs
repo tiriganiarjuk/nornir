@@ -34,6 +34,17 @@ pub fn refuse_in_json(content: &str) -> Result<(), FormatError> {
     })
 }
 
+/// The place of the key `name` in a YAML document, however it is quoted there: of its
+/// first appearance, or of a later one when `skipping` of them are passed by.
+pub(crate) fn yaml_key_place(content: &str, name: &'static str, skipping: usize) -> Option<TextPlace> {
+    let mut walk = Walk { sought: Some(Sought { name, skipping }), ..Walk::default() };
+    let error = ValueWalk { walk: &mut walk }.deserialize(serde_yaml::Deserializer::from_str(content)).err()?;
+    if walk.sought.is_some() {
+        return None; // The walk ended at something else.
+    }
+    error.location().map(|location| TextPlace { line: location.line(), column: location.column() })
+}
+
 /// Walk once to find a repeated key, and once more to stop at its first appearance.
 /// `walk_document` walks the whole document and gives the place it stopped at, if it did.
 fn refuse(walk_document: impl Fn(&mut Walk) -> Option<TextPlace>) -> Result<(), FormatError> {
@@ -84,7 +95,15 @@ struct Walk {
     keys_met: usize,
     /// The number of the key to stop at.
     stop_at: Option<usize>,
+    /// The key to stop at by its name; taken away once the walk has stopped at it.
+    sought: Option<Sought>,
     repeated: Option<Repeated>,
+}
+
+/// A key looked for by its name, and how many of its appearances to pass by first.
+struct Sought {
+    name: &'static str,
+    skipping: usize,
 }
 
 /// A repeated key: the number of its first appearance, and the way to it from the
@@ -105,6 +124,19 @@ impl Walk {
         if let Some(repeated) = &mut self.repeated {
             repeated.steps.push(step);
         }
+    }
+
+    /// Whether `key` is the one to stop at by its name.
+    fn stops_at_sought(&mut self, key: &str) -> bool {
+        match &mut self.sought {
+            Some(sought) if sought.name == key && sought.skipping > 0 => sought.skipping -= 1,
+            Some(sought) if sought.name == key => {
+                self.sought = None;
+                return true;
+            }
+            _ => {}
+        }
+        false
     }
 }
 
@@ -217,7 +249,7 @@ impl<'de> Visitor<'de> for KeyWalk<'_> {
     fn visit_str<E: Error>(self, key: &str) -> Result<(String, usize), E> {
         self.walk.keys_met += 1;
         let number = self.walk.keys_met;
-        if self.walk.stop_at == Some(number) {
+        if self.walk.stop_at == Some(number) || self.walk.stops_at_sought(key) {
             return Err(E::custom("the key looked for"));
         }
         if let Some(first) = self.seen.get(key) {

@@ -74,6 +74,12 @@ standard    = "'{path}' gives the key '{key}' twice: at {first}, and again at {a
 route       = "Only one of the two can hold, and which one is meant is the user's to say. Report the file's path and both places to the user and change neither; the file is corrected before it is read again."
 adversarial = "stop"
 
+[file_merge_key]
+class       = "parse_error"
+standard    = "'{path}' holds a YAML merge key, '<<', at {at}. '<<: *name' asks for the keys of the mapping anchored as 'name' to be copied in at that place, and this reader does not do that: the keys would be missing from what it hands over."
+route       = "In place of '<<: *name', write out the keys and values it stands for; a key the mapping already gives keeps the value it has there. A plain alias, 'key: *name', is applied and can stay. If the file is not yours to change, report its path and this place to the user."
+adversarial = "stop"
+
 [file_value_not_json]
 class       = "conversion_error"
 standard    = "'{path}' is valid {format} and holds a value JSON cannot carry: {reason}."
